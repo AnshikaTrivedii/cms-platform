@@ -1,0 +1,159 @@
+import { test, expect } from "@playwright/test";
+async function login(
+  page: import("@playwright/test").Page,
+  role = "SUPER_ADMIN",
+) {
+  await page.goto("/login");
+  await page
+    .getByLabel("Email address")
+    .fill(`${role.toLowerCase()}@test.invalid`);
+  await page.getByLabel("Password", { exact: true }).fill("TestStaff!2026");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Platform overview" }),
+  ).toBeVisible();
+}
+test("login keeps API tokens server-side and logout ends the browser session", async ({
+  page,
+  context,
+}) => {
+  await login(page);
+  const storage = await page.evaluate(() => ({
+    local: { ...localStorage },
+    session: { ...sessionStorage },
+  }));
+  expect(JSON.stringify(storage)).not.toContain("fixture:");
+  const session = await page.request.get("/api/session");
+  const body = await session.json();
+  expect(body).not.toHaveProperty("accessToken");
+  const cookie = (await context.cookies()).find(
+    (cookie) => cookie.name === "orion_staff",
+  );
+  expect(cookie?.httpOnly).toBe(true);
+  expect(cookie?.sameSite).toBe("Lax");
+  expect(cookie?.value).not.toContain("fixture:");
+  const csrf = body.csrf;
+  expect(
+    (
+      await page.request.post("/api/logout", {
+        headers: { Origin: "http://evil.invalid", "x-csrf-token": csrf },
+      })
+    ).status(),
+  ).toBe(403);
+  expect(
+    (await page.request.get("/api/gateway/client-data/devices")).status(),
+  ).toBe(404);
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(page).toHaveURL(/\/login$/);
+  expect((await page.request.get("/api/gateway/organizations")).status()).toBe(
+    401,
+  );
+});
+test("organization creation and first-admin invitations use the customer application", async ({
+  page,
+}) => {
+  await login(page, "SALES");
+  await page.getByRole("link", { name: "Organizations", exact: true }).click();
+  await page.getByRole("button", { name: "New organization" }).click();
+  await page
+    .getByLabel("Organization name", { exact: true })
+    .fill("Northwind Screens");
+  await page.getByLabel("Slug", { exact: true }).fill("northwind");
+  await page
+    .getByRole("button", { name: "Create organization", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Northwind Screens", exact: true }),
+  ).toBeVisible();
+  expect(
+    await page.getByRole("button", { name: "Activate organization" }).count(),
+  ).toBe(0);
+  await page.getByLabel("Full name", { exact: true }).fill("First Admin");
+  await page.getByLabel("Email", { exact: true }).fill("first@example.invalid");
+  await page
+    .getByRole("button", { name: "Create first-admin invitation" })
+    .click();
+  await expect(page.locator("code")).toHaveText(
+    "http://localhost:4000/accept-invitation?token=test-invitation",
+  );
+  await page.goto("/platform/team");
+  await expect(
+    page.getByRole("heading", { name: "Access restricted" }),
+  ).toBeVisible();
+});
+test("super admin creates staff and billing records", async ({ page }) => {
+  await login(page);
+  await page.getByRole("link", { name: "Team", exact: true }).click();
+  await page.getByLabel("Full name", { exact: true }).fill("Support Person");
+  await page
+    .getByLabel("Email", { exact: true })
+    .fill("support-new@example.invalid");
+  await page.getByLabel("Initial password").fill("Initial!2026");
+  await page.getByLabel("Platform role").selectOption("SUPPORT");
+  await page.getByRole("button", { name: "Create staff account" }).click();
+  await expect(page.getByText("Support Person", { exact: true })).toBeVisible();
+  await page.getByRole("link", { name: "Billing", exact: true }).click();
+  await page.getByRole("button", { name: "New plan", exact: true }).click();
+  await page.getByLabel("Plan name", { exact: true }).fill("Business");
+  await page.getByLabel("Code", { exact: true }).fill("business");
+  await page.getByLabel("Currency (ISO code)").fill("INR");
+  await page.getByLabel("Reference price (minor units)").fill("5000");
+  await page.getByLabel("Device allowance", { exact: true }).fill("10");
+  await page
+    .getByRole("button", { name: "Create plan version", exact: true })
+    .click();
+  await expect(
+    page.getByText("Plan version created", { exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Assign subscription", exact: true })
+    .click();
+  await page.getByRole("combobox", { name: "Organization", exact: true }).selectOption("org-a");
+  await page.getByRole("combobox", { name: "Plan version", exact: true }).selectOption("plan-1");
+  await page
+    .getByLabel("Audit reason", { exact: true })
+    .fill("Client onboarding");
+  await page
+    .getByRole("button", { name: "Assign subscription", exact: true })
+    .last()
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Acme Screens", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("10 devices", { exact: true })).toBeVisible();
+});
+test("support is read-only, unfinished reports are honest, and the mobile menu works", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await login(page, "SUPPORT");
+  await page.getByRole("button", { name: "Open menu" }).click();
+  await page.getByRole("link", { name: "Organizations", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Acme Screens", exact: true }),
+  ).toBeVisible();
+  expect(
+    await page.getByRole("button", { name: "New organization" }).count(),
+  ).toBe(0);
+  await expect(page.getByText("Ava Client", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Open menu" }).click();
+  await page.getByRole("link", { name: "Reports", exact: true }).click();
+  await expect(page.getByText("NOT YET AVAILABLE")).toBeVisible();
+});
+test("BFF strips caller bearer tokens and organization headers", async ({
+  page,
+}) => {
+  await login(page);
+  await page.request.get("/api/gateway/organizations", {
+    headers: {
+      Authorization: "Bearer attacker",
+      "x-organization-id": "other-tenant",
+    },
+  });
+  const captured = await (
+    await fetch("http://127.0.0.1:4011/__requests")
+  ).json();
+  const last = captured.at(-1);
+  expect(last.authorization).toBe("Bearer fixture:SUPER_ADMIN");
+  expect(last.organization).toBe(null);
+});

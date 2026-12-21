@@ -1,0 +1,13 @@
+{
+  "baseCommit": "2ca6bd8c2afd2487e06263555fe101fa23a70028",
+  "patches": [
+    {
+      "file": "0001-platform-api-and-billing.patch",
+      "sha256": "4edbf19c544c5980ea15593d3153b4c955f689de6e48d3d9533aba99dfae5938"
+    },
+    {
+      "file": "0002-deployment-and-portal-cutover.patch",
+      "sha256": "cd9e5269df4a38ff99a385081145d3c79faa763c2487d893b4bdecac6ebd8b3c"
+    }
+  ]
+}

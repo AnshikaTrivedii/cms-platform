@@ -1,0 +1,3094 @@
+diff --git a/apps/api/.env.example b/apps/api/.env.example
+index 55c2983..91cd488 100644
+--- a/apps/api/.env.example
++++ b/apps/api/.env.example
+@@ -52,3 +52,11 @@ ORION_ENV=development
+ # Per-event player logs. Production sets these to false.
+ PLAYER_HEARTBEAT_LOG=false
+ PLAYER_POP_LOG=false
++
++# Staff portal; include every allowed dashboard/staff origin explicitly.
++# CORS_ORIGINS=http://localhost:3000,http://localhost:3005
++# Development/test provider only. Always disabled in production.
++ORION_BILLING_TEST_ENABLED=false
++ORION_BILLING_TEST_SECRET=
++# Trusted fixtures keyed by "accountRef:subscriptionRef". See docs/platform-billing.md.
++ORION_BILLING_TEST_SNAPSHOTS={}
+diff --git a/apps/api/src/app.module.ts b/apps/api/src/app.module.ts
+index de5ed95..e145e17 100644
+--- a/apps/api/src/app.module.ts
++++ b/apps/api/src/app.module.ts
+@@ -1,3 +1,5 @@
++import { PlatformModule } from './platform/platform.module';
++import { BillingModule } from './billing/billing.module';
+ import { Module } from '@nestjs/common';
+ import { AppService } from './app.service';
+ import { AssetsModule } from './assets/assets.module';
+@@ -18,6 +20,8 @@ import { UsersModule } from './users/users.module';
+ @Module({
+   imports: [
+     PrismaModule,
++    PlatformModule,
++    BillingModule,
+     ObservabilityModule,
+     S3Module,
+     SyncModule,
+diff --git a/apps/api/src/auth/auth.service.ts b/apps/api/src/auth/auth.service.ts
+index 0d884e9..142b011 100644
+--- a/apps/api/src/auth/auth.service.ts
++++ b/apps/api/src/auth/auth.service.ts
+@@ -81,6 +81,12 @@ export class AuthService {
+     return this.createSessionResponse(user.id);
+   }
+ 
++  async platformLogin(dto: LoginDto) {
++    const result = await this.login(dto);
++    if (!result.user.platformRole) throw new UnauthorizedException('Invalid credentials');
++    return this.createSessionResponse(result.user.id!, true);
++  }
++
+   async acceptInvitation(dto: AcceptInvitationDto) {
+     const invitation = await this.prisma.invitation.findUnique({
+       where: { token: dto.token },
+@@ -119,14 +125,10 @@ export class AuthService {
+       }));
+ 
+     if (existingUser) {
+-      await this.prisma.user.update({
+-        where: { id: existingUser.id },
+-        data: {
+-          fullName: dto.fullName,
+-          passwordHash,
+-          status: UserStatus.ACTIVE,
+-        },
+-      });
++      if (existingUser.status !== UserStatus.ACTIVE || !(await bcrypt.compare(dto.password, existingUser.passwordHash))) {
++        throw new UnauthorizedException('Use the existing account password to accept this invitation');
++      }
++      if (existingUser.platformRole) throw new ForbiddenException('Staff accounts cannot accept customer invitations');
+     }
+ 
+     const membership = await this.prisma.organizationMembership.upsert({
+@@ -216,10 +218,10 @@ export class AuthService {
+   }
+ 
+   async resolveActorFromToken(token: string, scope: { organizationId?: string; organizationSlug?: string }) {
+-    let payload: { sub: string };
++    let payload: { sub: string; aud?: string };
+ 
+     try {
+-      payload = await this.jwtService.verifyAsync<{ sub: string }>(token, {
++      payload = await this.jwtService.verifyAsync<{ sub: string; aud?: string }>(token, {
+         secret: getJwtSecret(),
+       });
+     } catch (error) {
+@@ -232,6 +234,7 @@ export class AuthService {
+       throw new UnauthorizedException('Invalid token');
+     }
+ 
++    if (payload.aud && payload.aud !== 'orion-platform') throw new UnauthorizedException('Invalid token audience');
+     const user = await this.prisma.user.findUnique({
+       where: { id: payload.sub },
+       include: {
+@@ -259,11 +262,15 @@ export class AuthService {
+       platformRole: user.platformRole,
+     };
+ 
++    if (payload.aud === 'orion-platform') {
++      if (!user.platformRole) throw new UnauthorizedException('Staff access removed');
++      actor.authScope = 'platform';
++      return actor;
++    }
++
+     const canImpersonateOrganization =
+       user.platformRole === PlatformRole.SUPER_ADMIN ||
+-      user.platformRole === PlatformRole.PLATFORM_ADMIN ||
+-      user.platformRole === PlatformRole.SALES ||
+-      user.platformRole === PlatformRole.SUPPORT;
++      user.platformRole === PlatformRole.PLATFORM_ADMIN;
+ 
+     const orgMembership = user.memberships.find((membership) => {
+       if (scope.organizationId) {
+@@ -334,9 +341,9 @@ export class AuthService {
+     return randomBytes(24).toString('hex');
+   }
+ 
+-  private async createSessionResponse(userId: string) {
++  private async createSessionResponse(userId: string, platform = false) {
+     const accessToken = await this.jwtService.signAsync(
+-      { sub: userId },
++      { sub: userId, ...(platform ? { aud: 'orion-platform' } : {}) },
+       {
+         secret: getJwtSecret(),
+         expiresIn: '12h',
+diff --git a/apps/api/src/auth/jwt-auth.guard.ts b/apps/api/src/auth/jwt-auth.guard.ts
+index 7d3e10e..a46c3f3 100644
+--- a/apps/api/src/auth/jwt-auth.guard.ts
++++ b/apps/api/src/auth/jwt-auth.guard.ts
+@@ -1,10 +1,12 @@
+-import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common';
++import { CanActivate, ExecutionContext, Injectable, UnauthorizedException, ForbiddenException } from '@nestjs/common';
+ import { RequestWithActor } from '../common/interfaces/request-with-actor.interface';
++import { Reflector } from '@nestjs/core';
++import { PLATFORM_SESSION_ROUTE } from './platform-session.decorator';
+ import { AuthService } from './auth.service';
+ 
+ @Injectable()
+ export class JwtAuthGuard implements CanActivate {
+-  constructor(private readonly authService: AuthService) {}
++  constructor(private readonly authService: AuthService, private readonly reflector: Reflector) {}
+ 
+   async canActivate(context: ExecutionContext): Promise<boolean> {
+     const request = context.switchToHttp().getRequest<RequestWithActor>();
+@@ -23,6 +25,9 @@ export class JwtAuthGuard implements CanActivate {
+       organizationSlug: typeof organizationSlugHeader === 'string' ? organizationSlugHeader : undefined,
+     });
+ 
++    if (request.actor.authScope === 'platform' && !this.reflector.getAllAndOverride<boolean>(PLATFORM_SESSION_ROUTE, [context.getHandler(), context.getClass()])) {
++      throw new ForbiddenException('Staff sessions are only valid on platform routes');
++    }
+     return true;
+   }
+ }
+diff --git a/apps/api/src/auth/platform-session.decorator.ts b/apps/api/src/auth/platform-session.decorator.ts
+new file mode 100644
+index 0000000..d496b37
+--- /dev/null
++++ b/apps/api/src/auth/platform-session.decorator.ts
+@@ -0,0 +1,4 @@
++import { SetMetadata } from "@nestjs/common";
++export const PLATFORM_SESSION_ROUTE = "platform_session_route";
++/** Explicitly permits staff-scoped sessions on this controller/handler. */
++export const PlatformSession = () => SetMetadata(PLATFORM_SESSION_ROUTE, true);
+diff --git a/apps/api/src/billing/billing.controller.ts b/apps/api/src/billing/billing.controller.ts
+new file mode 100644
+index 0000000..3ca8cba
+--- /dev/null
++++ b/apps/api/src/billing/billing.controller.ts
+@@ -0,0 +1,98 @@
++import {
++  Body,
++  Controller,
++  Get,
++  Param,
++  Patch,
++  Post,
++  Req,
++  UseGuards,
++  RawBodyRequest,
++  BadRequestException,
++  HttpCode,
++} from "@nestjs/common";
++import type { Request } from "express";
++import { JwtAuthGuard } from "../auth/jwt-auth.guard";
++import { PlatformRolesGuard } from "../auth/platform-roles.guard";
++import { PlatformSession } from "../auth/platform-session.decorator";
++import { PlatformRoles } from "../common/decorators/platform-roles.decorator";
++import { CurrentActor } from "../common/decorators/current-actor.decorator";
++import type { RequestActor } from "../common/interfaces/request-with-actor.interface";
++import { BillingService } from "./billing.service";
++import {
++  CreatePlanDto,
++  CreateSubscriptionDto,
++  UpdateSubscriptionDto,
++} from "./billing.dto";
++@Controller("platform/billing")
++@PlatformSession()
++@UseGuards(JwtAuthGuard, PlatformRolesGuard)
++@PlatformRoles("SUPER_ADMIN", "PLATFORM_ADMIN", "SALES", "SUPPORT")
++export class BillingController {
++  constructor(private readonly billing: BillingService) {}
++  @Get("plans") plans() {
++    return this.billing.plans();
++  }
++  @Post("plans") @PlatformRoles("SUPER_ADMIN", "PLATFORM_ADMIN") createPlan(
++    @CurrentActor() actor: RequestActor,
++    @Body() dto: CreatePlanDto,
++  ) {
++    return this.billing.createPlan(actor, dto);
++  }
++  @Get("subscriptions") subscriptions() {
++    return this.billing.subscriptions();
++  }
++  @Post("subscriptions")
++  @PlatformRoles("SUPER_ADMIN", "PLATFORM_ADMIN")
++  createSubscription(
++    @CurrentActor() actor: RequestActor,
++    @Body() dto: CreateSubscriptionDto,
++  ) {
++    return this.billing.createSubscription(actor, dto);
++  }
++  @Patch("subscriptions/:id")
++  @PlatformRoles("SUPER_ADMIN", "PLATFORM_ADMIN")
++  update(
++    @CurrentActor() actor: RequestActor,
++    @Param("id") id: string,
++    @Body() dto: UpdateSubscriptionDto,
++  ) {
++    return this.billing.updateSubscription(actor, id, dto);
++  }
++  @Post("subscriptions/:id/reconcile")
++  @PlatformRoles("SUPER_ADMIN", "PLATFORM_ADMIN")
++  reconcile(@CurrentActor() actor: RequestActor, @Param("id") id: string) {
++    return this.billing.reconcile(actor, id);
++  }
++  @Get("invoices") invoices() {
++    return this.billing.invoices();
++  }
++  @Get("payments") payments() {
++    return this.billing.payments();
++  }
++  @Get("events") events() {
++    return this.billing.events();
++  }
++  @Get("audit") audit() {
++    return this.billing.audit();
++  }
++}
++// Separate from the session-guarded staff controller: providers authenticate by signature.
++@Controller("platform/billing/webhooks")
++export class BillingWebhookController {
++  constructor(private readonly billing: BillingService) {}
++  @Post(":provider")
++  @HttpCode(200)
++  webhook(
++    @Param("provider") provider: string,
++    @Req() request: RawBodyRequest<Request>,
++  ) {
++    if (!request.rawBody)
++      throw new BadRequestException("Raw webhook body is required");
++    return this.billing.webhook(
++      provider,
++      request.rawBody,
++      request.get("x-orion-test-signature"),
++    );
++  }
++}
+diff --git a/apps/api/src/billing/billing.dto.ts b/apps/api/src/billing/billing.dto.ts
+new file mode 100644
+index 0000000..69eb1d0
+--- /dev/null
++++ b/apps/api/src/billing/billing.dto.ts
+@@ -0,0 +1,47 @@
++import {
++  IsBoolean,
++  IsEnum,
++  IsInt,
++  IsObject,
++  IsOptional,
++  IsString,
++  Matches,
++  Max,
++  MaxLength,
++  Min,
++  IsIn,
++} from "class-validator";
++import {
++  BillingInterval,
++  BillingMode,
++  SubscriptionState,
++} from "@prisma/client";
++export class CreatePlanDto {
++  @Matches(/^[a-z0-9-]{1,60}$/) code!: string;
++  @IsInt() @Min(1) @Max(2147483647) version!: number;
++  @IsString() @MaxLength(160) name!: string;
++  @Matches(/^[A-Z]{3}$/) currency!: string;
++  @IsInt() @Min(0) @Max(2147483647) amountMinor!: number;
++  @IsEnum(BillingInterval) interval!: BillingInterval;
++  @IsOptional() @IsInt() @Min(1) @Max(2147483647) deviceLimit?: number | null;
++  @IsOptional() @IsObject() features?: Record<string, boolean>;
++}
++export class CreateSubscriptionDto {
++  @IsString() @MaxLength(100) organizationId!: string;
++  @IsString() @MaxLength(100) planId!: string;
++  @IsIn([SubscriptionState.ACTIVE, SubscriptionState.TRIALING])
++  status!: SubscriptionState;
++  @IsOptional()
++  @IsIn([BillingMode.MANUAL, BillingMode.TEST])
++  mode?: BillingMode;
++  @IsOptional() @IsString() @MaxLength(100) providerAccountRef?: string;
++  @IsOptional() @IsString() @MaxLength(160) providerCustomerRef?: string;
++  @IsOptional() @IsString() @MaxLength(160) providerSubscriptionRef?: string;
++  @IsString() @MaxLength(500) reason!: string;
++}
++export class UpdateSubscriptionDto {
++  @IsOptional() @IsEnum(SubscriptionState) status?: SubscriptionState;
++  @IsOptional() @IsBoolean() cancelAtPeriodEnd?: boolean;
++  @IsOptional() @IsInt() @Min(1) @Max(2147483647) deviceLimit?: number | null;
++  @IsString() @MaxLength(500) reason!: string;
++}
+diff --git a/apps/api/src/billing/billing.module.ts b/apps/api/src/billing/billing.module.ts
+new file mode 100644
+index 0000000..f50b978
+--- /dev/null
++++ b/apps/api/src/billing/billing.module.ts
+@@ -0,0 +1,14 @@
++import { Module } from "@nestjs/common";
++import { AuthModule } from "../auth/auth.module";
++import {
++  BillingController,
++  BillingWebhookController,
++} from "./billing.controller";
++import { BillingService } from "./billing.service";
++@Module({
++  imports: [AuthModule],
++  controllers: [BillingController, BillingWebhookController],
++  providers: [BillingService],
++  exports: [BillingService],
++})
++export class BillingModule {}
+diff --git a/apps/api/src/billing/billing.service.ts b/apps/api/src/billing/billing.service.ts
+new file mode 100644
+index 0000000..ad44149
+--- /dev/null
++++ b/apps/api/src/billing/billing.service.ts
+@@ -0,0 +1,528 @@
++import { MetricsService } from "../observability/metrics.service";
++import {
++  BadRequestException,
++  ConflictException,
++  Injectable,
++  NotFoundException,
++  ServiceUnavailableException,
++} from "@nestjs/common";
++import { BillingMode, Prisma, SubscriptionState } from "@prisma/client";
++import { createHash } from "crypto";
++import { PrismaService } from "../prisma/prisma.service";
++import { lockOrganization } from "../common/organization-lock";
++import type { RequestActor } from "../common/interfaces/request-with-actor.interface";
++import {
++  CreatePlanDto,
++  CreateSubscriptionDto,
++  UpdateSubscriptionDto,
++} from "./billing.dto";
++import {
++  assertTestBillingEnabled,
++  ProviderSnapshot,
++  TestBillingProvider,
++  VerifiedEvent,
++} from "./provider";
++import { assertManualTransition } from "./transitions";
++
++@Injectable()
++export class BillingService {
++  constructor(
++    private readonly prisma: PrismaService,
++    private readonly metrics: MetricsService,
++  ) {}
++  private readonly provider = new TestBillingProvider();
++  plans() {
++    return this.prisma.billingPlan.findMany({
++      orderBy: [{ code: "asc" }, { version: "desc" }],
++    });
++  }
++  subscriptions() {
++    return this.prisma.organizationSubscription.findMany({
++      include: {
++        plan: true,
++        organization: { select: { id: true, name: true, deviceLimit: true } },
++      },
++      orderBy: { createdAt: "desc" },
++    });
++  }
++  invoices() {
++    return this.prisma.billingInvoice.findMany({
++      include: { organization: { select: { id: true, name: true } } },
++      orderBy: { createdAt: "desc" },
++      take: 200,
++    });
++  }
++  payments() {
++    return this.prisma.billingPayment.findMany({
++      include: { organization: { select: { id: true, name: true } } },
++      orderBy: { createdAt: "desc" },
++      take: 200,
++    });
++  }
++  events() {
++    return this.prisma.billingWebhookEvent.findMany({
++      orderBy: { receivedAt: "desc" },
++      take: 200,
++    });
++  }
++  audit() {
++    return this.prisma.auditLog.findMany({
++      where: { action: { startsWith: "billing." } },
++      orderBy: { createdAt: "desc" },
++      take: 200,
++    });
++  }
++  private reason(reason: string) {
++    if (!reason?.trim())
++      throw new BadRequestException("An audit reason is required");
++    return reason.trim();
++  }
++  async createPlan(actor: RequestActor, dto: CreatePlanDto) {
++    const name = dto.name.trim();
++    if (
++      !(Intl as typeof Intl & { supportedValuesOf(key: "currency"): string[] })
++        .supportedValuesOf("currency")
++        .includes(dto.currency)
++    )
++      throw new BadRequestException("Unknown ISO currency");
++    if (!name) throw new BadRequestException("Plan name is required");
++    if (
++      dto.features &&
++      (Object.keys(dto.features).length > 100 ||
++        Object.entries(dto.features).some(
++          ([key, value]) =>
++            !/^[a-zA-Z0-9_-]{1,60}$/.test(key) || typeof value !== "boolean",
++        ))
++    )
++      throw new BadRequestException(
++        "Features must be named boolean entitlements",
++      );
++    return this.prisma.$transaction(async (tx) => {
++      const plan = await tx.billingPlan.create({
++        data: {
++          ...dto,
++          name,
++          features: dto.features || {},
++          deviceLimit: dto.deviceLimit ?? null,
++        },
++      });
++      await tx.auditLog.create({
++        data: {
++          actorUserId: actor.userId,
++          action: "billing.plan.created",
++          targetType: "billing_plan",
++          targetId: plan.id,
++          summary: `Created ${plan.code} version ${plan.version}`,
++          metadata: { currency: plan.currency, amountMinor: plan.amountMinor },
++        },
++      });
++      return plan;
++    });
++  }
++  private async allowance(
++    tx: Prisma.TransactionClient,
++    organizationId: string,
++    next: number | null,
++  ) {
++    const used = await tx.device.count({ where: { organizationId } });
++    if (next !== null && next < used)
++      throw new BadRequestException(
++        `Device limit cannot be lower than the ${used} registered devices`,
++      );
++    await tx.organization.update({
++      where: { id: organizationId },
++      data: { deviceLimit: next },
++    });
++  }
++  async createSubscription(actor: RequestActor, dto: CreateSubscriptionDto) {
++    const reason = this.reason(dto.reason);
++    const mode = dto.mode || BillingMode.MANUAL;
++    if (mode === BillingMode.TEST) {
++      assertTestBillingEnabled();
++      if (
++        ![
++          dto.providerAccountRef,
++          dto.providerCustomerRef,
++          dto.providerSubscriptionRef,
++        ].every((value) => value && /^[A-Za-z0-9_-]{1,160}$/.test(value))
++      )
++        throw new BadRequestException("Test provider references are required");
++    }
++    return this.prisma.$transaction(async (tx) => {
++      await lockOrganization(tx, dto.organizationId);
++      if (
++        await tx.organizationSubscription.findFirst({
++          where: { organizationId: dto.organizationId, current: true },
++        })
++      )
++        throw new ConflictException(
++          "Organization already has a current subscription",
++        );
++      const plan = await tx.billingPlan.findUnique({
++        where: { id: dto.planId },
++      });
++      if (!plan) throw new NotFoundException("Plan not found");
++      await this.allowance(tx, dto.organizationId, plan.deviceLimit);
++      const subscription = await tx.organizationSubscription.create({
++        data: {
++          organizationId: dto.organizationId,
++          planId: plan.id,
++          status: dto.status,
++          mode,
++          provider: mode === BillingMode.MANUAL ? "manual" : "test",
++          providerAccountRef:
++            mode === BillingMode.TEST ? dto.providerAccountRef! : "default",
++          providerCustomerRef:
++            mode === BillingMode.TEST ? dto.providerCustomerRef : null,
++          providerSubscriptionRef:
++            mode === BillingMode.TEST ? dto.providerSubscriptionRef : null,
++          deviceLimit: plan.deviceLimit,
++          features: plan.features as Prisma.InputJsonValue,
++        },
++      });
++      await tx.auditLog.create({
++        data: {
++          actorUserId: actor.userId,
++          organizationId: dto.organizationId,
++          action: "billing.subscription.created",
++          targetType: "subscription",
++          targetId: subscription.id,
++          summary: reason,
++          metadata: { planId: plan.id, mode, deviceLimit: plan.deviceLimit },
++        },
++      });
++      return subscription;
++    });
++  }
++  async updateSubscription(
++    actor: RequestActor,
++    id: string,
++    dto: UpdateSubscriptionDto,
++  ) {
++    const reason = this.reason(dto.reason);
++    return this.prisma.$transaction(async (tx) => {
++      const before = await tx.organizationSubscription.findUnique({
++        where: { id },
++      });
++      if (!before) throw new NotFoundException("Subscription not found");
++      await lockOrganization(tx, before.organizationId);
++      // Read after the shared lock so concurrent cancellation cannot be overwritten.
++      const subscription = await tx.organizationSubscription.findUniqueOrThrow({
++        where: { id },
++      });
++      if (!subscription.current)
++        throw new ConflictException(
++          "Historical subscriptions cannot be edited",
++        );
++      if (
++        subscription.mode !== BillingMode.MANUAL &&
++        (dto.status !== undefined || dto.cancelAtPeriodEnd !== undefined)
++      )
++        throw new BadRequestException(
++          "Provider subscription lifecycle is controlled by verified provider state",
++        );
++      const data: Prisma.OrganizationSubscriptionUpdateInput = {};
++      if (dto.status !== undefined) {
++        assertManualTransition(subscription.status, dto.status);
++        data.status = dto.status;
++        data.current = dto.status !== SubscriptionState.CANCELED;
++      }
++      if (dto.cancelAtPeriodEnd !== undefined)
++        data.cancelAtPeriodEnd = dto.cancelAtPeriodEnd;
++      if ("deviceLimit" in dto) {
++        await this.allowance(
++          tx,
++          subscription.organizationId,
++          dto.deviceLimit ?? null,
++        );
++        data.deviceLimit = dto.deviceLimit ?? null;
++      }
++      const updated = await tx.organizationSubscription.update({
++        where: { id },
++        data,
++      });
++      await tx.auditLog.create({
++        data: {
++          actorUserId: actor.userId,
++          organizationId: subscription.organizationId,
++          action: "billing.subscription.updated",
++          targetType: "subscription",
++          targetId: id,
++          summary: reason,
++          metadata: {
++            previousStatus: subscription.status,
++            status: updated.status,
++            previousDeviceLimit: subscription.deviceLimit,
++            deviceLimit: updated.deviceLimit,
++            cancelAtPeriodEnd: updated.cancelAtPeriodEnd,
++          },
++        },
++      });
++      // Cancellation and delinquency never suspend organizations or remove existing playback.
++      return updated;
++    });
++  }
++  private async applySnapshot(
++    tx: Prisma.TransactionClient,
++    id: string,
++    snapshot: ProviderSnapshot,
++    actorUserId: string | null,
++  ) {
++    const before = await tx.organizationSubscription.findUniqueOrThrow({
++      where: { id },
++    });
++    await lockOrganization(tx, before.organizationId);
++    const subscription = await tx.organizationSubscription.findUniqueOrThrow({
++      where: { id },
++      include: { plan: true },
++    });
++    if (
++      snapshot.customerRef !== subscription.providerCustomerRef ||
++      snapshot.subscriptionRef !== subscription.providerSubscriptionRef
++    )
++      throw new ConflictException(
++        "Provider references do not match this organization",
++      );
++    if (
++      (!subscription.current ||
++        subscription.status === SubscriptionState.CANCELED) &&
++      snapshot.status !== SubscriptionState.CANCELED
++    )
++      throw new ConflictException("Cannot reopen a historical subscription");
++    const scope = {
++      provider: subscription.provider,
++      providerAccountRef: subscription.providerAccountRef,
++      mode: subscription.mode,
++    };
++    for (const invoice of snapshot.invoices) {
++      if (invoice.currency !== subscription.plan.currency)
++        throw new ConflictException(
++          "Provider currency does not match the subscribed plan",
++        );
++      const key = { ...scope, providerInvoiceRef: invoice.id };
++      const existing = await tx.billingInvoice.findUnique({
++        where: { provider_providerAccountRef_mode_providerInvoiceRef: key },
++      });
++      if (existing && existing.subscriptionId !== id)
++        throw new ConflictException("Invoice belongs to another subscription");
++      const values = {
++        status: invoice.status,
++        currency: invoice.currency,
++        amountDueMinor: invoice.amountDueMinor,
++        amountPaidMinor: invoice.amountPaidMinor,
++      };
++      const saved = await tx.billingInvoice.upsert({
++        where: { provider_providerAccountRef_mode_providerInvoiceRef: key },
++        create: {
++          ...key,
++          ...values,
++          organizationId: subscription.organizationId,
++          subscriptionId: id,
++        },
++        update: values,
++      });
++      for (const payment of invoice.payments) {
++        const paymentKey = { ...scope, providerPaymentRef: payment.id };
++        const previous = await tx.billingPayment.findUnique({
++          where: {
++            provider_providerAccountRef_mode_providerPaymentRef: paymentKey,
++          },
++        });
++        if (previous && previous.invoiceId !== saved.id)
++          throw new ConflictException("Payment belongs to another invoice");
++        await tx.billingPayment.upsert({
++          where: {
++            provider_providerAccountRef_mode_providerPaymentRef: paymentKey,
++          },
++          create: {
++            ...paymentKey,
++            organizationId: subscription.organizationId,
++            invoiceId: saved.id,
++            currency: invoice.currency,
++            amountMinor: payment.amountMinor,
++            status: payment.status,
++          },
++          update: {
++            currency: invoice.currency,
++            amountMinor: payment.amountMinor,
++            status: payment.status,
++          },
++        });
++      }
++    }
++    const updated = await tx.organizationSubscription.update({
++      where: { id },
++      data: {
++        status: snapshot.status,
++        current: snapshot.status !== SubscriptionState.CANCELED,
++        currentPeriodStart: snapshot.currentPeriodStart
++          ? new Date(snapshot.currentPeriodStart)
++          : null,
++        currentPeriodEnd: snapshot.currentPeriodEnd
++          ? new Date(snapshot.currentPeriodEnd)
++          : null,
++        cancelAtPeriodEnd: snapshot.cancelAtPeriodEnd,
++        lastReconciledAt: new Date(),
++      },
++    });
++    await tx.auditLog.create({
++      data: {
++        actorUserId,
++        organizationId: subscription.organizationId,
++        action: "billing.subscription.reconciled",
++        targetType: "subscription",
++        targetId: id,
++        summary: "Applied authoritative provider snapshot",
++        metadata: {
++          previousStatus: subscription.status,
++          status: snapshot.status,
++          provider: subscription.provider,
++          mode: subscription.mode,
++        },
++      },
++    });
++    return updated;
++  }
++  private async processEvent(id: string) {
++    try {
++      return await this.prisma.$transaction(
++        async (tx) => {
++          await tx.$queryRaw`SELECT id FROM "BillingWebhookEvent" WHERE id = ${id} FOR UPDATE`;
++          const event = await tx.billingWebhookEvent.findUniqueOrThrow({
++            where: { id },
++          });
++          if (event.status === "PROCESSED")
++            return { received: true, duplicate: true };
++          const subscription = await tx.organizationSubscription.findUnique({
++            where: {
++              provider_providerAccountRef_mode_providerSubscriptionRef: {
++                provider: event.provider,
++                providerAccountRef: event.providerAccountRef,
++                mode: event.mode,
++                providerSubscriptionRef: event.providerSubscriptionRef,
++              },
++            },
++          });
++          if (!subscription)
++            throw new NotFoundException(
++              "No organization is bound to this provider subscription",
++            );
++          await lockOrganization(tx, subscription.organizationId);
++          const snapshot = await this.provider.fetchSubscription(
++            event.providerAccountRef,
++            event.providerSubscriptionRef,
++          );
++          await this.applySnapshot(tx, subscription.id, snapshot, null);
++          await tx.billingWebhookEvent.update({
++            where: { id },
++            data: {
++              status: "PROCESSED",
++              processedAt: new Date(),
++              lastError: null,
++              attempts: { increment: 1 },
++            },
++          });
++          return { received: true, duplicate: false };
++        },
++        { timeout: 15000 },
++      );
++    } catch (error) {
++      this.metrics.increment("BillingWebhookFailure");
++      await this.prisma.billingWebhookEvent.updateMany({
++        where: { id, status: { not: "PROCESSED" } },
++        data: {
++          status: "FAILED",
++          attempts: { increment: 1 },
++          lastError:
++            error instanceof Error
++              ? error.message.slice(0, 500)
++              : "Processing failed",
++        },
++      });
++      throw error;
++    }
++  }
++  async webhook(provider: string, raw: Buffer, signature: string | undefined) {
++    if (provider !== "test")
++      throw new ServiceUnavailableException(
++        "No payment provider is configured",
++      );
++    let event: VerifiedEvent;
++    try {
++      event = this.provider.verify(raw, signature);
++    } catch (error) {
++      this.metrics.increment("BillingWebhookInvalid");
++      throw error;
++    }
++    const key = {
++      provider: "test",
++      providerAccountRef: event.accountRef,
++      mode: BillingMode.TEST,
++      providerEventRef: event.eventRef,
++    };
++    const payloadHash = createHash("sha256").update(raw).digest("hex");
++    let receipt;
++    try {
++      receipt = await this.prisma.billingWebhookEvent.create({
++        data: {
++          ...key,
++          providerSubscriptionRef: event.subscriptionRef,
++          payloadHash,
++        },
++      });
++    } catch (error) {
++      if (
++        !(error instanceof Prisma.PrismaClientKnownRequestError) ||
++        error.code !== "P2002"
++      )
++        throw error;
++      receipt = await this.prisma.billingWebhookEvent.findUniqueOrThrow({
++        where: { provider_providerAccountRef_mode_providerEventRef: key },
++      });
++      if (receipt.payloadHash !== payloadHash)
++        throw new ConflictException(
++          "Event identifier was reused with different content",
++        );
++    }
++    const result = await this.processEvent(receipt.id);
++    if (!result.duplicate) this.metrics.increment("BillingWebhookProcessed");
++    return result;
++  }
++  async reconcile(actor: RequestActor, id: string) {
++    const subscription = await this.prisma.organizationSubscription.findUnique({
++      where: { id },
++    });
++    if (!subscription) throw new NotFoundException("Subscription not found");
++    if (
++      subscription.mode !== BillingMode.TEST ||
++      subscription.provider !== "test"
++    )
++      throw new BadRequestException(
++        "This subscription has no configured payment provider",
++      );
++    const result = await this.prisma.$transaction(
++      async (tx) => {
++        await lockOrganization(tx, subscription.organizationId);
++        const snapshot = await this.provider.fetchSubscription(
++          subscription.providerAccountRef,
++          subscription.providerSubscriptionRef!,
++        );
++        return this.applySnapshot(tx, id, snapshot, actor.userId);
++      },
++      { timeout: 15000 },
++    );
++    const events = await this.prisma.billingWebhookEvent.findMany({
++      where: {
++        provider: subscription.provider,
++        providerAccountRef: subscription.providerAccountRef,
++        mode: subscription.mode,
++        providerSubscriptionRef: subscription.providerSubscriptionRef!,
++        status: { not: "PROCESSED" },
++      },
++      take: 100,
++    });
++    for (const event of events) await this.processEvent(event.id);
++    this.metrics.increment("BillingReconciliationSuccess");
++    return result;
++  }
++}
+diff --git a/apps/api/src/billing/provider.ts b/apps/api/src/billing/provider.ts
+new file mode 100644
+index 0000000..0967ac0
+--- /dev/null
++++ b/apps/api/src/billing/provider.ts
+@@ -0,0 +1,179 @@
++import {
++  BadRequestException,
++  ServiceUnavailableException,
++  UnauthorizedException,
++} from "@nestjs/common";
++import { createHmac, timingSafeEqual } from "crypto";
++import { InvoiceState, PaymentState, SubscriptionState } from "@prisma/client";
++export type VerifiedEvent = {
++  eventRef: string;
++  accountRef: string;
++  subscriptionRef: string;
++};
++export type ProviderSnapshot = {
++  subscriptionRef: string;
++  customerRef: string;
++  status: SubscriptionState;
++  currentPeriodStart: string | null;
++  currentPeriodEnd: string | null;
++  cancelAtPeriodEnd: boolean;
++  invoices: Array<{
++    id: string;
++    status: InvoiceState;
++    currency: string;
++    amountDueMinor: number;
++    amountPaidMinor: number;
++    payments: Array<{ id: string; status: PaymentState; amountMinor: number }>;
++  }>;
++};
++export interface BillingProvider {
++  verify(raw: Buffer, signature: string | undefined): VerifiedEvent;
++  fetchSubscription(
++    accountRef: string,
++    subscriptionRef: string,
++  ): Promise<ProviderSnapshot>;
++  createCheckout(): Promise<never>;
++}
++export function testBillingEnabled() {
++  return (
++    process.env.NODE_ENV !== "production" &&
++    process.env.ORION_ENV !== "production" &&
++    process.env.ORION_BILLING_TEST_ENABLED === "true"
++  );
++}
++export function assertTestBillingEnabled() {
++  if (!testBillingEnabled())
++    throw new ServiceUnavailableException("No payment provider is configured");
++  if (
++    !process.env.ORION_BILLING_TEST_SECRET ||
++    process.env.ORION_BILLING_TEST_SECRET.length < 32
++  )
++    throw new ServiceUnavailableException(
++      "Test provider secret must contain at least 32 characters",
++    );
++}
++function ref(value: unknown): value is string {
++  return typeof value === "string" && /^[A-Za-z0-9_-]{1,160}$/.test(value);
++}
++function money(value: unknown) {
++  return (
++    typeof value === "number" &&
++    Number.isSafeInteger(value) &&
++    value >= 0 &&
++    value <= 2147483647
++  );
++}
++export function validateSnapshot(
++  snapshot: ProviderSnapshot,
++  subscriptionRef: string,
++): ProviderSnapshot {
++  if (
++    !snapshot ||
++    snapshot.subscriptionRef !== subscriptionRef ||
++    !ref(snapshot.customerRef) ||
++    !Object.values(SubscriptionState).includes(snapshot.status) ||
++    typeof snapshot.cancelAtPeriodEnd !== "boolean" ||
++    !Array.isArray(snapshot.invoices) ||
++    snapshot.invoices.length > 100
++  )
++    throw new BadRequestException("Invalid provider subscription snapshot");
++  for (const date of [snapshot.currentPeriodStart, snapshot.currentPeriodEnd])
++    if (
++      date !== null &&
++      (typeof date !== "string" || !Number.isFinite(Date.parse(date)))
++    )
++      throw new BadRequestException("Invalid billing period");
++  if (
++    snapshot.currentPeriodStart &&
++    snapshot.currentPeriodEnd &&
++    Date.parse(snapshot.currentPeriodEnd) <=
++      Date.parse(snapshot.currentPeriodStart)
++  )
++    throw new BadRequestException("Invalid billing period ordering");
++  const invoices = new Set<string>();
++  const payments = new Set<string>();
++  for (const invoice of snapshot.invoices) {
++    if (
++      !ref(invoice.id) ||
++      invoices.has(invoice.id) ||
++      !Object.values(InvoiceState).includes(invoice.status) ||
++      !/^[A-Z]{3}$/.test(invoice.currency) ||
++      !money(invoice.amountDueMinor) ||
++      !money(invoice.amountPaidMinor) ||
++      !Array.isArray(invoice.payments) ||
++      invoice.payments.length > 100
++    )
++      throw new BadRequestException("Invalid provider invoice");
++    invoices.add(invoice.id);
++    for (const payment of invoice.payments) {
++      if (
++        !ref(payment.id) ||
++        payments.has(payment.id) ||
++        !Object.values(PaymentState).includes(payment.status) ||
++        !money(payment.amountMinor)
++      )
++        throw new BadRequestException("Invalid provider payment");
++      payments.add(payment.id);
++    }
++  }
++  return snapshot;
++}
++/** Development-only adapter. Snapshots are trusted operator fixtures, never webhook data. */
++export class TestBillingProvider implements BillingProvider {
++  verify(raw: Buffer, signature: string | undefined): VerifiedEvent {
++    assertTestBillingEnabled();
++    if (raw.length > 64 * 1024)
++      throw new BadRequestException("Webhook exceeds 64 KiB");
++    const match = /^t=(\d+),v1=([a-f0-9]{64})$/.exec(signature || "");
++    if (!match || Math.abs(Date.now() / 1000 - Number(match[1])) > 300)
++      throw new UnauthorizedException("Invalid webhook signature");
++    const expected = createHmac(
++      "sha256",
++      process.env.ORION_BILLING_TEST_SECRET!,
++    )
++      .update(`${match[1]}.`)
++      .update(raw)
++      .digest();
++    if (!timingSafeEqual(expected, Buffer.from(match[2], "hex")))
++      throw new UnauthorizedException("Invalid webhook signature");
++    let event: VerifiedEvent;
++    try {
++      event = JSON.parse(raw.toString("utf8"));
++    } catch {
++      throw new BadRequestException("Invalid webhook JSON");
++    }
++    if (
++      !event ||
++      !ref(event.eventRef) ||
++      !ref(event.accountRef) ||
++      !ref(event.subscriptionRef)
++    )
++      throw new BadRequestException("Invalid webhook event");
++    return {
++      eventRef: event.eventRef,
++      accountRef: event.accountRef,
++      subscriptionRef: event.subscriptionRef,
++    };
++  }
++  async fetchSubscription(
++    accountRef: string,
++    subscriptionRef: string,
++  ): Promise<ProviderSnapshot> {
++    assertTestBillingEnabled();
++    let fixtures: Record<string, ProviderSnapshot>;
++    try {
++      fixtures = JSON.parse(process.env.ORION_BILLING_TEST_SNAPSHOTS || "{}");
++    } catch {
++      throw new ServiceUnavailableException("Invalid test provider fixtures");
++    }
++    const snapshot = fixtures[`${accountRef}:${subscriptionRef}`];
++    if (!snapshot)
++      throw new ServiceUnavailableException("Provider snapshot unavailable");
++    return validateSnapshot(snapshot, subscriptionRef);
++  }
++  async createCheckout(): Promise<never> {
++    throw new ServiceUnavailableException(
++      "Checkout is disabled until a live provider is selected",
++    );
++  }
++}
+diff --git a/apps/api/src/billing/transitions.ts b/apps/api/src/billing/transitions.ts
+new file mode 100644
+index 0000000..359c0eb
+--- /dev/null
++++ b/apps/api/src/billing/transitions.ts
+@@ -0,0 +1,19 @@
++import { BadRequestException } from "@nestjs/common";
++import { SubscriptionState } from "@prisma/client";
++const transitions: Record<SubscriptionState, SubscriptionState[]> = {
++  INCOMPLETE: ["TRIALING", "ACTIVE", "CANCELED"],
++  TRIALING: ["ACTIVE", "PAST_DUE", "UNPAID", "CANCELED"],
++  ACTIVE: ["PAST_DUE", "UNPAID", "CANCELED"],
++  PAST_DUE: ["ACTIVE", "UNPAID", "CANCELED"],
++  UNPAID: ["ACTIVE", "CANCELED"],
++  CANCELED: [],
++};
++export function assertManualTransition(
++  from: SubscriptionState,
++  to: SubscriptionState,
++) {
++  if (from !== to && !transitions[from].includes(to))
++    throw new BadRequestException(
++      `Cannot change subscription from ${from} to ${to}`,
++    );
++}
+diff --git a/apps/api/src/client-data/client-data.service.ts b/apps/api/src/client-data/client-data.service.ts
+index 37a85bd..c7fcf88 100644
+--- a/apps/api/src/client-data/client-data.service.ts
++++ b/apps/api/src/client-data/client-data.service.ts
+@@ -1,3 +1,4 @@
++import { lockOrganization } from '../common/organization-lock';
+ import {
+   BadRequestException,
+   ForbiddenException,
+@@ -826,7 +827,11 @@ export class ClientDataService {
+       throw new BadRequestException('A device with this name already exists');
+     }
+ 
+-    const device = await this.prisma.device.create({
++    const device = await this.prisma.$transaction(async tx => {
++      await lockOrganization(tx, organizationId);
++      await this.assertDeviceLimit(organizationId, tx);
++      if (await tx.device.findFirst({ where: { organizationId, name } })) throw new BadRequestException('A device with this name already exists');
++      return tx.device.create({
+       data: {
+         organizationId,
+         name,
+@@ -842,6 +847,7 @@ export class ClientDataService {
+         os: body.os?.trim() || 'Unknown',
+       },
+       include: { currentPlaylist: { select: { name: true } } },
++      });
+     });
+ 
+     return this.serializeDevice(device);
+@@ -1440,7 +1446,9 @@ export class ClientDataService {
+     // Atomic pair — prevents double-pair race, and re-checks the device limit so
+     // two concurrent pairings cannot both slip past the allowance.
+     const updateResult = await this.prisma.$transaction(async (tx) => {
++      await lockOrganization(tx, organizationId);
+       await this.assertDeviceLimit(organizationId, tx);
++      if (await tx.device.findFirst({ where: { organizationId, name, id: { not: device.id } } })) throw new BadRequestException('A device with this name already exists in your organization');
+ 
+       return tx.device.updateMany({
+         where: { id: device.id, isPaired: false },
+diff --git a/apps/api/src/common/config/cors.ts b/apps/api/src/common/config/cors.ts
+new file mode 100644
+index 0000000..ba01059
+--- /dev/null
++++ b/apps/api/src/common/config/cors.ts
+@@ -0,0 +1,27 @@
++export function configuredCorsOrigins(
++  value = process.env.CORS_ORIGINS,
++  production = process.env.NODE_ENV === "production",
++): string[] {
++  if (!value?.trim() && production)
++    throw new Error("CORS_ORIGINS is required in production");
++  const origins = (value || "http://localhost:3000,http://localhost:3005")
++    .split(",")
++    .map((s) => s.trim())
++    .filter(Boolean);
++  for (const origin of origins) {
++    const url = new URL(origin);
++    if (
++      url.origin !== origin ||
++      !["http:", "https:"].includes(url.protocol) ||
++      url.username ||
++      url.password ||
++      (production && url.protocol !== "https:")
++    )
++      throw new Error(`Invalid CORS origin: ${origin}`);
++  }
++  return [...new Set(origins)];
++}
++export const corsOriginAllowed = (
++  origin: string | undefined,
++  origins: string[],
++) => !origin || origins.includes(origin);
+diff --git a/apps/api/src/common/interfaces/request-with-actor.interface.ts b/apps/api/src/common/interfaces/request-with-actor.interface.ts
+index 903fc5c..114c8c7 100644
+--- a/apps/api/src/common/interfaces/request-with-actor.interface.ts
++++ b/apps/api/src/common/interfaces/request-with-actor.interface.ts
+@@ -1,6 +1,7 @@
+ import type { PlatformRoleValue, OrganizationRoleValue } from '../constants/access';
+ 
+ export type RequestActor = {
++  authScope?: 'platform';
+   userId: string;
+   email: string;
+   fullName: string;
+diff --git a/apps/api/src/common/organization-lock.ts b/apps/api/src/common/organization-lock.ts
+new file mode 100644
+index 0000000..620879f
+--- /dev/null
++++ b/apps/api/src/common/organization-lock.ts
+@@ -0,0 +1,12 @@
++import { NotFoundException } from "@nestjs/common";
++import type { Prisma } from "@prisma/client";
++/** All quota writers use the same row lock, including legacy customer routes. */
++export async function lockOrganization(
++  tx: Prisma.TransactionClient,
++  organizationId: string,
++) {
++  const rows = await tx.$queryRaw<
++    Array<{ id: string }>
++  >`SELECT id FROM "Organization" WHERE id = ${organizationId} FOR UPDATE`;
++  if (!rows.length) throw new NotFoundException("Organization not found");
++}
+diff --git a/apps/api/src/main.ts b/apps/api/src/main.ts
+index d6b6aac..02a5e0c 100644
+--- a/apps/api/src/main.ts
++++ b/apps/api/src/main.ts
+@@ -4,22 +4,15 @@ import { NestFactory } from '@nestjs/core';
+ import { NestExpressApplication } from '@nestjs/platform-express';
+ import { resolve } from 'path';
+ import { AppModule } from './app.module';
++import { configuredCorsOrigins, corsOriginAllowed } from './common/config/cors';
+ import { getJwtSecret } from './common/config/jwt-secret';
+ 
+-function configuredCorsOrigins(): string[] {
+-  const configured = (process.env.CORS_ORIGINS ?? 'http://localhost:3000')
+-    .split(',')
+-    .map((origin) => origin.trim())
+-    .filter(Boolean);
+-  return configured.length ? configured : ['http://localhost:3000'];
+-}
+-
+ async function bootstrap() {
+   getJwtSecret();
+   const corsOrigins = configuredCorsOrigins();
+-  const app = await NestFactory.create<NestExpressApplication>(AppModule);
++  const app = await NestFactory.create<NestExpressApplication>(AppModule, { rawBody: true });
+   app.enableCors({
+-    origin: true,
++    origin: (origin, callback) => callback(null, corsOriginAllowed(origin, corsOrigins)),
+     credentials: false,
+     allowedHeaders: ['Content-Type', 'Authorization', 'x-organization-id'],
+   });
+@@ -27,7 +20,9 @@ async function bootstrap() {
+   app.useStaticAssets(resolve(uploadDirectory), {
+     prefix: '/uploads/',
+     setHeaders: (res) => {
+-      res.setHeader('Access-Control-Allow-Origin', corsOrigins[0] ?? 'http://localhost:3000');
++      const origin = res.req.headers.origin;
++      if (origin && corsOrigins.includes(origin)) res.setHeader('Access-Control-Allow-Origin', origin);
++      res.setHeader('Vary', 'Origin');
+       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+     },
+   });
+diff --git a/apps/api/src/observability/metrics.service.ts b/apps/api/src/observability/metrics.service.ts
+index 728e096..9cb2c95 100644
+--- a/apps/api/src/observability/metrics.service.ts
++++ b/apps/api/src/observability/metrics.service.ts
+@@ -6,7 +6,11 @@ type CounterName =
+   | 'PopLogsEnqueued'
+   | 'PopLogsDuplicates'
+   | 'PopLogsInvalid'
+-  | 'MediaDownloadFailures';
++  | 'MediaDownloadFailures'
++  | 'BillingWebhookFailure'
++  | 'BillingWebhookInvalid'
++  | 'BillingWebhookProcessed'
++  | 'BillingReconciliationSuccess';
+ 
+ @Injectable()
+ export class MetricsService implements OnModuleInit, OnModuleDestroy {
+diff --git a/apps/api/src/organizations/dto/update-organization.dto.ts b/apps/api/src/organizations/dto/update-organization.dto.ts
+index cd592fe..064056b 100644
+--- a/apps/api/src/organizations/dto/update-organization.dto.ts
++++ b/apps/api/src/organizations/dto/update-organization.dto.ts
+@@ -12,7 +12,7 @@ export class UpdateOrganizationDto {
+ 
+   @IsOptional()
+   @IsEmail()
+-  primaryContactEmail?: string;
++  primaryContactEmail?: string | null;
+ 
+   @IsOptional()
+   @IsString()
+diff --git a/apps/api/src/organizations/organizations.module.ts b/apps/api/src/organizations/organizations.module.ts
+index 4962cf1..69ae683 100644
+--- a/apps/api/src/organizations/organizations.module.ts
++++ b/apps/api/src/organizations/organizations.module.ts
+@@ -7,5 +7,6 @@ import { OrganizationsService } from './organizations.service';
+   imports: [AuthModule],
+   controllers: [OrganizationsController],
+   providers: [OrganizationsService],
++  exports: [OrganizationsService],
+ })
+ export class OrganizationsModule {}
+diff --git a/apps/api/src/organizations/organizations.service.ts b/apps/api/src/organizations/organizations.service.ts
+index 99e82ed..600806f 100644
+--- a/apps/api/src/organizations/organizations.service.ts
++++ b/apps/api/src/organizations/organizations.service.ts
+@@ -1,3 +1,4 @@
++import { lockOrganization } from '../common/organization-lock';
+ import {
+   BadRequestException,
+   ConflictException,
+@@ -123,7 +124,7 @@ export class OrganizationsService {
+       throw new NotFoundException('Organization not found');
+     }
+ 
+-    return organization;
++    return { ...organization, invitations: organization.invitations.map(({ token: _token, ...invitation }) => invitation) };
+   }
+ 
+   async activateOrganization(actor: RequestActor, organizationId: string, dto: ActivateOrganizationDto) {
+@@ -151,7 +152,9 @@ export class OrganizationsService {
+   }
+ 
+   async updateOrganization(actor: RequestActor, organizationId: string, dto: UpdateOrganizationDto) {
+-    const organization = await this.prisma.organization.findUnique({ where: { id: organizationId } });
++    return this.prisma.$transaction(async tx => {
++    await lockOrganization(tx, organizationId);
++    const organization = await tx.organization.findUnique({ where: { id: organizationId } });
+     if (!organization) {
+       throw new NotFoundException('Organization not found');
+     }
+@@ -159,7 +162,7 @@ export class OrganizationsService {
+     const data: {
+       name?: string;
+       primaryContactName?: string;
+-      primaryContactEmail?: string;
++      primaryContactEmail?: string | null;
+       salesNotes?: string;
+       deviceLimit?: number | null;
+     } = {};
+@@ -170,13 +173,13 @@ export class OrganizationsService {
+       data.name = name;
+     }
+     if (typeof dto.primaryContactName === 'string') data.primaryContactName = dto.primaryContactName.trim();
+-    if (typeof dto.primaryContactEmail === 'string') data.primaryContactEmail = dto.primaryContactEmail.toLowerCase();
++    if ('primaryContactEmail' in dto) data.primaryContactEmail = dto.primaryContactEmail?.trim().toLowerCase() || null;
+     if (typeof dto.salesNotes === 'string') data.salesNotes = dto.salesNotes;
+ 
+     if ('deviceLimit' in dto) {
+       const nextLimit = dto.deviceLimit ?? null;
+       if (nextLimit !== null) {
+-        const deviceCount = await this.prisma.device.count({ where: { organizationId } });
++        const deviceCount = await tx.device.count({ where: { organizationId } });
+         if (nextLimit < deviceCount) {
+           throw new BadRequestException(
+             `Device limit cannot be lower than the ${deviceCount} device${deviceCount === 1 ? '' : 's'} already registered`,
+@@ -190,12 +193,13 @@ export class OrganizationsService {
+       return organization;
+     }
+ 
+-    const updated = await this.prisma.organization.update({
++    const updated = await tx.organization.update({
+       where: { id: organizationId },
+       data,
+     });
+ 
+-    await this.auditService.log({
++    if ('deviceLimit' in dto) await tx.organizationSubscription.updateMany({ where: { organizationId, current: true }, data: { deviceLimit: updated.deviceLimit } });
++    await tx.auditLog.create({ data: {
+       actorUserId: actor.userId,
+       organizationId,
+       action: 'organization.updated',
+@@ -207,9 +211,10 @@ export class OrganizationsService {
+         previousDeviceLimit: organization.deviceLimit,
+         deviceLimit: updated.deviceLimit,
+       },
+-    });
++    } });
+ 
+     return updated;
++    });
+   }
+ 
+   async inviteFirstAdmin(actor: RequestActor, organizationId: string, dto: InviteFirstAdminDto) {
+@@ -291,7 +296,7 @@ export class OrganizationsService {
+       throw new NotFoundException('Organization not found');
+     }
+ 
+-    return organization;
++    return { ...organization, invitations: organization.invitations.map(({ token: _token, ...invitation }) => invitation) };
+   }
+ 
+   async inviteMember(actor: RequestActor, organizationId: string, dto: InviteMemberDto) {
+@@ -354,15 +359,8 @@ export class OrganizationsService {
+         },
+       }));
+ 
+-    if (existingUser) {
+-      await this.prisma.user.update({
+-        where: { id: existingUser.id },
+-        data: {
+-          fullName: dto.fullName,
+-          passwordHash,
+-          status: UserStatus.ACTIVE,
+-        },
+-      });
++    if (existingUser && (existingUser.platformRole || existingUser.status !== UserStatus.ACTIVE)) {
++      throw new ConflictException('Cannot add a staff or unavailable account as a customer member');
+     }
+ 
+     const membership = await this.prisma.organizationMembership.create({
+diff --git a/apps/api/src/platform/platform.controller.ts b/apps/api/src/platform/platform.controller.ts
+new file mode 100644
+index 0000000..56422e5
+--- /dev/null
++++ b/apps/api/src/platform/platform.controller.ts
+@@ -0,0 +1,187 @@
++import {
++  Body,
++  Controller,
++  Delete,
++  Get,
++  Param,
++  Patch,
++  Post,
++  UseGuards,
++  ForbiddenException,
++  NotFoundException,
++} from "@nestjs/common";
++import { AuthService } from "../auth/auth.service";
++import { JwtAuthGuard } from "../auth/jwt-auth.guard";
++import { PlatformRolesGuard } from "../auth/platform-roles.guard";
++import { PlatformSession } from "../auth/platform-session.decorator";
++import { LoginDto } from "../auth/dto/login.dto";
++import { CurrentActor } from "../common/decorators/current-actor.decorator";
++import { PlatformRoles } from "../common/decorators/platform-roles.decorator";
++import type { RequestActor } from "../common/interfaces/request-with-actor.interface";
++import { OrganizationsService } from "../organizations/organizations.service";
++import { UsersService } from "../users/users.service";
++import { CreateOrganizationDto } from "../organizations/dto/create-organization.dto";
++import { UpdateOrganizationDto } from "../organizations/dto/update-organization.dto";
++import { ActivateOrganizationDto } from "../organizations/dto/activate-organization.dto";
++import { InviteFirstAdminDto } from "../organizations/dto/invite-first-admin.dto";
++import { CreateMemberDto } from "../organizations/dto/create-member.dto";
++import { InviteMemberDto } from "../organizations/dto/invite-member.dto";
++import { UpdateMemberPermissionsDto } from "../organizations/dto/update-member-permissions.dto";
++import { UpdateMemberRoleDto } from "../organizations/dto/update-member-role.dto";
++import { CreatePlatformUserDto } from "../users/dto/create-platform-user.dto";
++
++@Controller("platform/auth")
++@PlatformSession()
++export class PlatformAuthController {
++  constructor(private readonly auth: AuthService) {}
++  @Post("login") login(@Body() dto: LoginDto) {
++    return this.auth.platformLogin(dto);
++  }
++  @Get("me")
++  @UseGuards(JwtAuthGuard, PlatformRolesGuard)
++  @PlatformRoles("SUPER_ADMIN", "PLATFORM_ADMIN", "SALES", "SUPPORT")
++  async me(@CurrentActor() actor: RequestActor) {
++    return {
++      id: actor.userId,
++      email: actor.email,
++      fullName: actor.fullName,
++      platformRole: actor.platformRole,
++    };
++  }
++}
++@Controller("platform/organizations")
++@PlatformSession()
++@UseGuards(JwtAuthGuard, PlatformRolesGuard)
++@PlatformRoles("SUPER_ADMIN", "PLATFORM_ADMIN", "SALES", "SUPPORT")
++export class PlatformOrganizationsController {
++  constructor(private readonly organizations: OrganizationsService) {}
++  @Get() async list(@CurrentActor() actor: RequestActor) {
++    const rows = await this.organizations.listOrganizations(actor);
++    return rows.map(({ memberships, ...row }) => ({
++      ...row,
++      _count: { ...row._count, memberships: memberships.length },
++    }));
++  }
++  @Get(":id") async get(
++    @CurrentActor() actor: RequestActor,
++    @Param("id") id: string,
++  ) {
++    const rows = await this.organizations.listOrganizations(actor);
++    const row = rows.find((row) => row.id === id);
++    if (!row) throw new NotFoundException("Organization not found");
++    const { memberships, ...summary } = row;
++    return {
++      ...summary,
++      _count: { ...summary._count, memberships: memberships.length },
++    };
++  }
++  @Post()
++  @PlatformRoles("SUPER_ADMIN", "PLATFORM_ADMIN", "SALES")
++  create(
++    @CurrentActor() actor: RequestActor,
++    @Body() dto: CreateOrganizationDto,
++  ) {
++    return this.organizations.createOrganization(actor, dto);
++  }
++  @Patch(":id")
++  @PlatformRoles("SUPER_ADMIN", "PLATFORM_ADMIN")
++  update(
++    @CurrentActor() actor: RequestActor,
++    @Param("id") id: string,
++    @Body() dto: UpdateOrganizationDto,
++  ) {
++    return this.organizations.updateOrganization(actor, id, dto);
++  }
++  @Patch(":id/activate")
++  @PlatformRoles("SUPER_ADMIN", "PLATFORM_ADMIN")
++  activate(
++    @CurrentActor() actor: RequestActor,
++    @Param("id") id: string,
++    @Body() dto: ActivateOrganizationDto,
++  ) {
++    return this.organizations.activateOrganization(actor, id, dto);
++  }
++  @Post(":id/first-admin-invitations")
++  @PlatformRoles("SUPER_ADMIN", "PLATFORM_ADMIN", "SALES")
++  inviteAdmin(
++    @CurrentActor() actor: RequestActor,
++    @Param("id") id: string,
++    @Body() dto: InviteFirstAdminDto,
++  ) {
++    return this.organizations.inviteFirstAdmin(actor, id, dto);
++  }
++  @Get(":id/members")
++  @PlatformRoles("SUPER_ADMIN", "PLATFORM_ADMIN", "SUPPORT")
++  members(@CurrentActor() actor: RequestActor, @Param("id") id: string) {
++    return this.organizations.listMembers(actor, id);
++  }
++  @Post(":id/members")
++  @PlatformRoles("SUPER_ADMIN", "PLATFORM_ADMIN")
++  createMember(
++    @CurrentActor() actor: RequestActor,
++    @Param("id") id: string,
++    @Body() dto: CreateMemberDto,
++  ) {
++    return this.organizations.createMember(actor, id, dto);
++  }
++  @Post(":id/members/invitations")
++  @PlatformRoles("SUPER_ADMIN", "PLATFORM_ADMIN")
++  inviteMember(
++    @CurrentActor() actor: RequestActor,
++    @Param("id") id: string,
++    @Body() dto: InviteMemberDto,
++  ) {
++    return this.organizations.inviteMember(actor, id, dto);
++  }
++  @Patch(":id/members/:memberId/permissions")
++  @PlatformRoles("SUPER_ADMIN", "PLATFORM_ADMIN")
++  permissions(
++    @CurrentActor() actor: RequestActor,
++    @Param("id") id: string,
++    @Param("memberId") memberId: string,
++    @Body() dto: UpdateMemberPermissionsDto,
++  ) {
++    return this.organizations.updateMemberPermissions(actor, id, memberId, dto);
++  }
++  @Patch(":id/members/:memberId/role")
++  @PlatformRoles("SUPER_ADMIN", "PLATFORM_ADMIN")
++  role(
++    @CurrentActor() actor: RequestActor,
++    @Param("id") id: string,
++    @Param("memberId") memberId: string,
++    @Body() dto: UpdateMemberRoleDto,
++  ) {
++    return this.organizations.updateMemberRole(actor, id, memberId, dto);
++  }
++  @Delete(":id/members/:memberId")
++  @PlatformRoles("SUPER_ADMIN", "PLATFORM_ADMIN")
++  remove(
++    @CurrentActor() actor: RequestActor,
++    @Param("id") id: string,
++    @Param("memberId") memberId: string,
++  ) {
++    return this.organizations.removeMember(actor, id, memberId);
++  }
++}
++@Controller("platform/users")
++@PlatformSession()
++@UseGuards(JwtAuthGuard, PlatformRolesGuard)
++@PlatformRoles("SUPER_ADMIN", "PLATFORM_ADMIN")
++export class PlatformUsersController {
++  constructor(private readonly users: UsersService) {}
++  @Get() list() {
++    return this.users.listPlatformUsers();
++  }
++  @Post()
++  @PlatformRoles("SUPER_ADMIN")
++  create(
++    @CurrentActor() actor: RequestActor,
++    @Body() dto: CreatePlatformUserDto,
++  ) {
++    if (dto.platformRole === "SUPER_ADMIN")
++      throw new ForbiddenException(
++        "Super admin provisioning requires a separate operational procedure",
++      );
++    return this.users.createPlatformUser(actor, dto);
++  }
++}
+diff --git a/apps/api/src/platform/platform.module.ts b/apps/api/src/platform/platform.module.ts
+new file mode 100644
+index 0000000..7dcc068
+--- /dev/null
++++ b/apps/api/src/platform/platform.module.ts
+@@ -0,0 +1,18 @@
++import { Module } from "@nestjs/common";
++import { AuthModule } from "../auth/auth.module";
++import { OrganizationsModule } from "../organizations/organizations.module";
++import { UsersModule } from "../users/users.module";
++import {
++  PlatformAuthController,
++  PlatformOrganizationsController,
++  PlatformUsersController,
++} from "./platform.controller";
++@Module({
++  imports: [AuthModule, OrganizationsModule, UsersModule],
++  controllers: [
++    PlatformAuthController,
++    PlatformOrganizationsController,
++    PlatformUsersController,
++  ],
++})
++export class PlatformModule {}
+diff --git a/apps/api/src/player-release/player-release.controller.ts b/apps/api/src/player-release/player-release.controller.ts
+index aad74f3..4b2fe14 100644
+--- a/apps/api/src/player-release/player-release.controller.ts
++++ b/apps/api/src/player-release/player-release.controller.ts
+@@ -2,6 +2,7 @@ import { BadRequestException, Body, Controller, Get, Param, Patch, Post, Put, Re
+ import type { Request } from 'express';
+ import { Type } from 'class-transformer';
+ import { IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
++import { PlatformSession } from '../auth/platform-session.decorator';
+ import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+ import { PlatformRolesGuard } from '../auth/platform-roles.guard';
+ import { CurrentActor } from '../common/decorators/current-actor.decorator';
+@@ -26,6 +27,7 @@ class CreatePlayerReleaseDto {
+   notes?: string;
+ }
+ 
++@PlatformSession()
+ @Controller('platform/player-releases')
+ @UseGuards(JwtAuthGuard, PlatformRolesGuard)
+ export class PlayerReleaseController {
+diff --git a/apps/api/src/users/users.module.ts b/apps/api/src/users/users.module.ts
+index 0e7e8a8..3ad353d 100644
+--- a/apps/api/src/users/users.module.ts
++++ b/apps/api/src/users/users.module.ts
+@@ -7,5 +7,6 @@ import { UsersService } from './users.service';
+   imports: [AuthModule],
+   controllers: [UsersController],
+   providers: [UsersService],
++  exports: [UsersService],
+ })
+ export class UsersModule {}
+diff --git a/apps/api/tsconfig.build.json b/apps/api/tsconfig.build.json
+index 9aa5801..e3bbe40 100644
+--- a/apps/api/tsconfig.build.json
++++ b/apps/api/tsconfig.build.json
+@@ -1,4 +1,11 @@
+ {
+   "extends": "./tsconfig.json",
+-  "exclude": ["node_modules", "dist", "**/*.spec.ts"]
++  "exclude": [
++    "node_modules",
++    "dist",
++    "**/*.spec.ts"
++  ],
++  "compilerOptions": {
++    "incremental": false
++  }
+ }
+diff --git a/docs/platform-billing.md b/docs/platform-billing.md
+new file mode 100644
+index 0000000..2f6b32e
+--- /dev/null
++++ b/docs/platform-billing.md
+@@ -0,0 +1,50 @@
++# Platform API and billing operations
++
++All staff endpoints live under `/api/platform`. The customer and Android routes are retained. Staff login uses `/api/platform/auth/login`; its `aud=orion-platform` tokens are valid only on explicitly marked platform controllers. API guards reload the user role/status from PostgreSQL for every authenticated request. SALES/SUPPORT no longer receive an ORG_ADMIN context just by supplying an organization header; genuine organization memberships still apply to legacy customer sessions.
++
++Billing models live in the existing Prisma schema and database. Migrations are additive. No customer is enrolled or charged automatically. Plan versions are immutable. Amounts use integer minor units and an explicit ISO currency. The application does not issue tax invoices, store cards, or support live checkout yet.
++
++`POST /platform/billing/plans` creates `{code,version,name,currency,amountMinor,interval,deviceLimit?,features?}`. Intervals: MANUAL/MONTH/YEAR. Feature values are booleans. `POST /platform/billing/subscriptions` explicitly enrolls `{organizationId,planId,status:ACTIVE|TRIALING,reason}`. The selected plan's device allowance is applied atomically; an allowance below current usage is rejected. `PATCH /platform/billing/subscriptions/:id` supports manual status, cancellation scheduling, and device-limit override with a nonempty reason. Provider lifecycle cannot be changed manually. Canceled subscriptions are retained as history; another current subscription may be assigned. PostgreSQL enforces one current subscription per organization.
++
++Organization status and existing playback are never changed by billing states. Cancellation retains the current device allowance. Manual `cancelAtPeriodEnd` is an administrative record, not an automated scheduler. This is deliberate until provider, grace-period, tax and self-service requirements are selected. Legacy organization quota edits update the current subscription allowance too, with an audit event. All quota writers lock the same Organization row.
++
++GET `/platform/billing/{plans,subscriptions,invoices,payments,events,audit}` exposes staff views; invoice/payment/event/audit lists return the newest 200 records; subscription history is complete. SUPER_ADMIN and PLATFORM_ADMIN write billing; SALES/SUPPORT read only. No browser redirect endpoint changes billing state.
++
++## Local test provider
++
++Never enable this adapter on a production deployment. It is disabled whenever NODE_ENV or ORION_ENV is `production`, even if the flag is true.
++
++Set `ORION_BILLING_TEST_ENABLED=true` and a random `ORION_BILLING_TEST_SECRET` of at least 32 characters. Configure trusted authoritative fixtures in `ORION_BILLING_TEST_SNAPSHOTS`:
++
++```json
++{"account_demo:sub_demo":{"subscriptionRef":"sub_demo","customerRef":"customer_demo","status":"ACTIVE","currentPeriodStart":"2026-12-01T00:00:00Z","currentPeriodEnd":"2027-01-01T00:00:00Z","cancelAtPeriodEnd":false,"invoices":[{"id":"invoice_demo","status":"PAID","currency":"INR","amountDueMinor":5000,"amountPaidMinor":5000,"payments":[{"id":"payment_demo","status":"SUCCEEDED","amountMinor":5000}]}]}}
++```
++
++Those are test fixture amounts, not proposed Orion pricing. Use a matching INR test plan. Bind a TEST subscription through the authenticated API by adding `mode:TEST`, `providerAccountRef:account_demo`, `providerCustomerRef:customer_demo`, `providerSubscriptionRef:sub_demo` to its creation request. The staff portal BFF forwards these same fields; no browser bearer token is needed.
++
++After starting the local API, run:
++
++```sh
++npm run billing:test-event -- --event event_demo --account account_demo --subscription sub_demo
++```
++
++The helper signs exact raw bytes using the shared test secret and sends them to `/api/platform/billing/webhooks/test`. It refuses non-local API hosts. Signatures expire after five minutes. Webhook requests cannot provide authoritative subscription/invoice/payment state: the adapter reads trusted fixtures instead.
++
++Events are verified before persistence. Provider/account/environment/event IDs are unique. Processing locks receipts and the owning organization, fetches authoritative provider state, and commits invoice/payment/subscription/audit writes and the processed receipt together. Concurrent duplicates have one effect. Failures persist a bounded error and attempt count; retry the same signed event with a fresh timestamp. Reusing an event ID with different content is rejected. Cross-customer/invoice/payment reference collisions roll back processing.
++
++## Reconciliation and monitoring
++
++Administrators can use `POST /api/platform/billing/subscriptions/:id/reconcile` or, after building the API:
++
++```sh
++npm run billing:reconcile -- --actor-email admin@example.com --subscription SUBSCRIPTION_DATABASE_ID
++npm run billing:reconcile -- --actor-email admin@example.com --all
++```
++
++The CLI requires an active administrator for audit attribution. `--all` processes current provider-managed subscriptions. Reconciliation applies authoritative state and retries up to 100 pending/failed events for that subscription. A failed reconciliation exits nonzero. Manual subscriptions and unconfigured providers reject reconciliation. Investigate FAILED events and old `lastReconciledAt` values in the staff portal. Do not mark payments paid based on a checkout redirect.
++
++Before implementing a real provider adapter, obtain provider, billing country, currency, tax requirements, customer self-service choices, and delinquency/grace-period rules. Replace signature verification/fetch/checkout with that provider's maintained SDK, keep production/test credentials distinct, and run provider sandbox tests. Keep webhook event identifiers, account mapping, transaction boundaries and reconciliation behavior unchanged.
++
++## Verification
++
++Use PostgreSQL 17 on localhost with an isolated database named `orion_platform_test`. Never point tests at customer data. Set both DATABASE_URL and ORION_TEST_DATABASE_URL to that database, generate Prisma, apply migrations, then run `npm run test:platform`. The test runner rejects non-local hosts and any other database name. Existing player/layout/location/schedule tests should also pass. Production CI provisions a disposable PostgreSQL service and gates deployment on these checks plus all app builds.
+diff --git a/package.json b/package.json
+index df8d061..023b1bc 100644
+--- a/package.json
++++ b/package.json
+@@ -27,7 +27,10 @@
+     "db:seed": "ORION_SEED_DEMO_DATA=true npx prisma db seed",
+     "start:api": "bash scripts/start-api.sh",
+     "db:migrate": "npx prisma migrate dev",
+-    "db:reset": "npx prisma migrate reset"
++    "db:reset": "npx prisma migrate reset",
++    "test:platform": "npm run build:api && node --test scripts/platform-billing.test.cjs",
++    "billing:reconcile": "node scripts/reconcile-billing.cjs",
++    "billing:test-event": "node scripts/send-billing-test-event.cjs"
+   },
+   "prisma": {
+     "seed": "npx tsx prisma/seed.ts"
+diff --git a/prisma/migrations/20261219090000_platform_billing/migration.sql b/prisma/migrations/20261219090000_platform_billing/migration.sql
+new file mode 100644
+index 0000000..66c121c
+--- /dev/null
++++ b/prisma/migrations/20261219090000_platform_billing/migration.sql
+@@ -0,0 +1,162 @@
++-- CreateEnum
++CREATE TYPE "BillingInterval" AS ENUM ('MANUAL', 'MONTH', 'YEAR');
++
++-- CreateEnum
++CREATE TYPE "BillingMode" AS ENUM ('MANUAL', 'TEST', 'LIVE');
++
++-- CreateEnum
++CREATE TYPE "SubscriptionState" AS ENUM ('INCOMPLETE', 'TRIALING', 'ACTIVE', 'PAST_DUE', 'UNPAID', 'CANCELED');
++
++-- CreateEnum
++CREATE TYPE "InvoiceState" AS ENUM ('DRAFT', 'OPEN', 'PAID', 'VOID', 'UNCOLLECTIBLE');
++
++-- CreateEnum
++CREATE TYPE "PaymentState" AS ENUM ('PENDING', 'SUCCEEDED', 'FAILED', 'REFUNDED');
++
++-- CreateEnum
++CREATE TYPE "WebhookState" AS ENUM ('RECEIVED', 'PROCESSED', 'FAILED');
++
++-- CreateTable
++CREATE TABLE "BillingPlan" (
++    "id" TEXT NOT NULL,
++    "code" TEXT NOT NULL,
++    "version" INTEGER NOT NULL,
++    "name" TEXT NOT NULL,
++    "currency" TEXT NOT NULL,
++    "amountMinor" INTEGER NOT NULL,
++    "interval" "BillingInterval" NOT NULL,
++    "deviceLimit" INTEGER,
++    "features" JSONB NOT NULL DEFAULT '{}',
++    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++
++    CONSTRAINT "BillingPlan_pkey" PRIMARY KEY ("id")
++);
++
++-- CreateTable
++CREATE TABLE "OrganizationSubscription" (
++    "id" TEXT NOT NULL,
++    "organizationId" TEXT NOT NULL,
++    "planId" TEXT NOT NULL,
++    "current" BOOLEAN NOT NULL DEFAULT true,
++    "status" "SubscriptionState" NOT NULL,
++    "mode" "BillingMode" NOT NULL DEFAULT 'MANUAL',
++    "provider" TEXT NOT NULL DEFAULT 'manual',
++    "providerAccountRef" TEXT NOT NULL DEFAULT 'default',
++    "providerCustomerRef" TEXT,
++    "providerSubscriptionRef" TEXT,
++    "deviceLimit" INTEGER,
++    "features" JSONB NOT NULL DEFAULT '{}',
++    "currentPeriodStart" TIMESTAMP(3),
++    "currentPeriodEnd" TIMESTAMP(3),
++    "cancelAtPeriodEnd" BOOLEAN NOT NULL DEFAULT false,
++    "lastReconciledAt" TIMESTAMP(3),
++    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    "updatedAt" TIMESTAMP(3) NOT NULL,
++
++    CONSTRAINT "OrganizationSubscription_pkey" PRIMARY KEY ("id")
++);
++
++-- CreateTable
++CREATE TABLE "BillingInvoice" (
++    "id" TEXT NOT NULL,
++    "organizationId" TEXT NOT NULL,
++    "subscriptionId" TEXT NOT NULL,
++    "provider" TEXT NOT NULL,
++    "providerAccountRef" TEXT NOT NULL,
++    "mode" "BillingMode" NOT NULL,
++    "providerInvoiceRef" TEXT NOT NULL,
++    "status" "InvoiceState" NOT NULL,
++    "currency" TEXT NOT NULL,
++    "amountDueMinor" INTEGER NOT NULL,
++    "amountPaidMinor" INTEGER NOT NULL,
++    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    "updatedAt" TIMESTAMP(3) NOT NULL,
++
++    CONSTRAINT "BillingInvoice_pkey" PRIMARY KEY ("id")
++);
++
++-- CreateTable
++CREATE TABLE "BillingPayment" (
++    "id" TEXT NOT NULL,
++    "organizationId" TEXT NOT NULL,
++    "invoiceId" TEXT NOT NULL,
++    "provider" TEXT NOT NULL,
++    "providerAccountRef" TEXT NOT NULL,
++    "mode" "BillingMode" NOT NULL,
++    "providerPaymentRef" TEXT NOT NULL,
++    "status" "PaymentState" NOT NULL,
++    "amountMinor" INTEGER NOT NULL,
++    "currency" TEXT NOT NULL,
++    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    "updatedAt" TIMESTAMP(3) NOT NULL,
++
++    CONSTRAINT "BillingPayment_pkey" PRIMARY KEY ("id")
++);
++
++-- CreateTable
++CREATE TABLE "BillingWebhookEvent" (
++    "id" TEXT NOT NULL,
++    "provider" TEXT NOT NULL,
++    "providerAccountRef" TEXT NOT NULL,
++    "mode" "BillingMode" NOT NULL,
++    "providerEventRef" TEXT NOT NULL,
++    "providerSubscriptionRef" TEXT NOT NULL,
++    "payloadHash" TEXT NOT NULL,
++    "status" "WebhookState" NOT NULL DEFAULT 'RECEIVED',
++    "attempts" INTEGER NOT NULL DEFAULT 0,
++    "lastError" TEXT,
++    "receivedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    "processedAt" TIMESTAMP(3),
++
++    CONSTRAINT "BillingWebhookEvent_pkey" PRIMARY KEY ("id")
++);
++
++-- CreateIndex
++CREATE UNIQUE INDEX "BillingPlan_code_version_key" ON "BillingPlan"("code", "version");
++
++-- CreateIndex
++CREATE INDEX "OrganizationSubscription_organizationId_current_idx" ON "OrganizationSubscription"("organizationId", "current");
++
++-- CreateIndex
++CREATE UNIQUE INDEX "OrganizationSubscription_provider_providerAccountRef_mode_p_key" ON "OrganizationSubscription"("provider", "providerAccountRef", "mode", "providerSubscriptionRef");
++
++-- CreateIndex
++CREATE INDEX "BillingInvoice_organizationId_createdAt_idx" ON "BillingInvoice"("organizationId", "createdAt");
++
++-- CreateIndex
++CREATE UNIQUE INDEX "BillingInvoice_provider_providerAccountRef_mode_providerInv_key" ON "BillingInvoice"("provider", "providerAccountRef", "mode", "providerInvoiceRef");
++
++-- CreateIndex
++CREATE INDEX "BillingPayment_organizationId_createdAt_idx" ON "BillingPayment"("organizationId", "createdAt");
++
++-- CreateIndex
++CREATE UNIQUE INDEX "BillingPayment_provider_providerAccountRef_mode_providerPay_key" ON "BillingPayment"("provider", "providerAccountRef", "mode", "providerPaymentRef");
++
++-- CreateIndex
++CREATE INDEX "BillingWebhookEvent_status_receivedAt_idx" ON "BillingWebhookEvent"("status", "receivedAt");
++
++-- CreateIndex
++CREATE UNIQUE INDEX "BillingWebhookEvent_provider_providerAccountRef_mode_provid_key" ON "BillingWebhookEvent"("provider", "providerAccountRef", "mode", "providerEventRef");
++
++-- AddForeignKey
++ALTER TABLE "OrganizationSubscription" ADD CONSTRAINT "OrganizationSubscription_organizationId_fkey" FOREIGN KEY ("organizationId") REFERENCES "Organization"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "OrganizationSubscription" ADD CONSTRAINT "OrganizationSubscription_planId_fkey" FOREIGN KEY ("planId") REFERENCES "BillingPlan"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "BillingInvoice" ADD CONSTRAINT "BillingInvoice_organizationId_fkey" FOREIGN KEY ("organizationId") REFERENCES "Organization"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "BillingInvoice" ADD CONSTRAINT "BillingInvoice_subscriptionId_fkey" FOREIGN KEY ("subscriptionId") REFERENCES "OrganizationSubscription"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "BillingPayment" ADD CONSTRAINT "BillingPayment_organizationId_fkey" FOREIGN KEY ("organizationId") REFERENCES "Organization"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "BillingPayment" ADD CONSTRAINT "BillingPayment_invoiceId_fkey" FOREIGN KEY ("invoiceId") REFERENCES "BillingInvoice"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
++
++
++-- Prisma cannot express partial unique indexes. Historical subscriptions are retained.
++CREATE UNIQUE INDEX "OrganizationSubscription_one_current_per_organization"
++ON "OrganizationSubscription" ("organizationId") WHERE "current" = true;
+diff --git a/prisma/schema.prisma b/prisma/schema.prisma
+index 997a49e..c4a81c2 100644
+--- a/prisma/schema.prisma
++++ b/prisma/schema.prisma
+@@ -249,15 +249,18 @@ model User {
+ }
+ 
+ model Organization {
+-  id                  String                   @id @default(cuid())
++  subscriptions       OrganizationSubscription[]
++  billingInvoices     BillingInvoice[]
++  billingPayments     BillingPayment[]
++  id                  String                     @id @default(cuid())
+   name                String
+-  slug                String                   @unique
+-  status              OrganizationStatus       @default(DRAFT)
++  slug                String                     @unique
++  status              OrganizationStatus         @default(DRAFT)
+   primaryContactName  String?
+   primaryContactEmail String?
+   salesNotes          String?
+   /// IANA zone used to interpret and render schedule wall-clock times.
+-  timezone            String                   @default("Asia/Kolkata")
++  timezone            String                     @default("Asia/Kolkata")
+   /// Max devices this organization may have. Null means unlimited.
+   deviceLimit         Int?
+   memberships         OrganizationMembership[]
+@@ -271,8 +274,8 @@ model Organization {
+   tickers             Ticker[]
+   proofOfPlayLogs     ProofOfPlayLog[]
+   auditLogs           AuditLog[]
+-  createdAt           DateTime                 @default(now())
+-  updatedAt           DateTime                 @updatedAt
++  createdAt           DateTime                   @default(now())
++  updatedAt           DateTime                   @updatedAt
+ }
+ 
+ model Playlist {
+@@ -456,26 +459,26 @@ model Device {
+   isPaired      Boolean @default(false)
+ 
+   // Enterprise device identity
+-  playerVersion  String    @default("")
+-  playerVersionCode Int    @default(0)
+-  deviceOwner Boolean      @default(false)
+-  silentUpdateCapable Boolean @default(false)
+-  androidVersion String    @default("")
+-  lastSeenAt     DateTime?
+-  macAddress     String    @default("")
+-  deviceModel    String    @default("")
+-  manufacturer   String    @default("")
+-  orientation    String    @default("LANDSCAPE")
++  playerVersion             String    @default("")
++  playerVersionCode         Int       @default(0)
++  deviceOwner               Boolean   @default(false)
++  silentUpdateCapable       Boolean   @default(false)
++  androidVersion            String    @default("")
++  lastSeenAt                DateTime?
++  macAddress                String    @default("")
++  deviceModel               String    @default("")
++  manufacturer              String    @default("")
++  orientation               String    @default("LANDSCAPE")
+   /// When true, the player stretches playlist assets to fill the full display.
+-  stretchToFit   Boolean   @default(false)
++  stretchToFit              Boolean   @default(false)
+   /// Device-level default durations (seconds), used only when the playlist slot
+   /// leaves durationSeconds NULL. A playlist override always wins.
+-  defaultImageDuration       Int       @default(10)
+-  defaultVideoDuration       Int       @default(10)
+-  defaultDocumentDuration    Int       @default(20)
+-  defaultUrlDuration         Int       @default(20)
+-  playbackSettingsUpdatedAt  DateTime?
+-  timezone       String    @default("UTC")
++  defaultImageDuration      Int       @default(10)
++  defaultVideoDuration      Int       @default(10)
++  defaultDocumentDuration   Int       @default(20)
++  defaultUrlDuration        Int       @default(20)
++  playbackSettingsUpdatedAt DateTime?
++  timezone                  String    @default("UTC")
+ 
+   // Health telemetry
+   storageTotalBytes     BigInt    @default(0)
+@@ -534,10 +537,10 @@ model Device {
+   allowDeviceLocationUpdates Boolean               @default(false)
+ 
+   /// Last GNSS report from the player. Telemetry only — not the dashboard marker.
+-  lastGpsLatitude        Float?
+-  lastGpsLongitude       Float?
+-  lastGpsAccuracyMeters  Float?
+-  lastGpsAt              DateTime?
++  lastGpsLatitude       Float?
++  lastGpsLongitude      Float?
++  lastGpsAccuracyMeters Float?
++  lastGpsAt             DateTime?
+ 
+   createdAt DateTime @default(now())
+   updatedAt DateTime @updatedAt
+@@ -560,39 +563,41 @@ model Device {
+ }
+ 
+ model PlayerRelease {
+-  id String @id @default(cuid())
+-  versionCode Int? @unique
+-  versionName String?
+-  apkKey String @unique
+-  sizeBytes Int?
+-  sha256 String?
++  id                String              @id @default(cuid())
++  versionCode       Int?                @unique
++  versionName       String?
++  apkKey            String              @unique
++  sizeBytes         Int?
++  sha256            String?
+   signingCertSha256 String?
+-  notes String @default("")
+-  status PlayerReleaseStatus @default(DRAFT)
+-  createdById String
+-  createdAt DateTime @default(now())
+-  verifiedAt DateTime?
+-  activatedAt DateTime?
+-  updatedAt DateTime @updatedAt
+-
+-  createdBy User @relation("PlayerReleaseCreator", fields: [createdById], references: [id])
++  notes             String              @default("")
++  status            PlayerReleaseStatus @default(DRAFT)
++  createdById       String
++  createdAt         DateTime            @default(now())
++  verifiedAt        DateTime?
++  activatedAt       DateTime?
++  updatedAt         DateTime            @updatedAt
++
++  createdBy     User              @relation("PlayerReleaseCreator", fields: [createdById], references: [id])
+   deviceUpdates DeviceAppUpdate[]
++
+   @@index([status, versionCode])
+ }
+ 
+ model DeviceAppUpdate {
+-  id String @id @default(cuid())
+-  deviceId String
+-  releaseId String
+-  state DeviceAppUpdateState @default(AVAILABLE)
+-  progress Int @default(0)
+-  error String?
+-  retryCount Int @default(0)
+-  createdAt DateTime @default(now())
+-  updatedAt DateTime @updatedAt
+-
+-  device Device @relation(fields: [deviceId], references: [id], onDelete: Cascade)
++  id         String               @id @default(cuid())
++  deviceId   String
++  releaseId  String
++  state      DeviceAppUpdateState @default(AVAILABLE)
++  progress   Int                  @default(0)
++  error      String?
++  retryCount Int                  @default(0)
++  createdAt  DateTime             @default(now())
++  updatedAt  DateTime             @updatedAt
++
++  device  Device        @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+   release PlayerRelease @relation(fields: [releaseId], references: [id], onDelete: Cascade)
++
+   @@unique([deviceId, releaseId])
+   @@index([releaseId, state])
+ }
+@@ -866,3 +871,149 @@ model DeviceSystemLog {
+   @@index([deviceId, createdAt])
+   @@index([deviceId, category])
+ }
++
++// Billing is additive; existing organizations are not automatically enrolled.
++enum BillingInterval {
++  MANUAL
++  MONTH
++  YEAR
++}
++
++enum BillingMode {
++  MANUAL
++  TEST
++  LIVE
++}
++
++enum SubscriptionState {
++  INCOMPLETE
++  TRIALING
++  ACTIVE
++  PAST_DUE
++  UNPAID
++  CANCELED
++}
++
++enum InvoiceState {
++  DRAFT
++  OPEN
++  PAID
++  VOID
++  UNCOLLECTIBLE
++}
++
++enum PaymentState {
++  PENDING
++  SUCCEEDED
++  FAILED
++  REFUNDED
++}
++
++enum WebhookState {
++  RECEIVED
++  PROCESSED
++  FAILED
++}
++
++model BillingPlan {
++  id            String                     @id @default(cuid())
++  code          String
++  version       Int
++  name          String
++  currency      String
++  amountMinor   Int
++  interval      BillingInterval
++  deviceLimit   Int?
++  features      Json                       @default("{}")
++  createdAt     DateTime                   @default(now())
++  subscriptions OrganizationSubscription[]
++
++  @@unique([code, version])
++}
++
++model OrganizationSubscription {
++  id                      String            @id @default(cuid())
++  organizationId          String
++  planId                  String
++  current                 Boolean           @default(true)
++  status                  SubscriptionState
++  mode                    BillingMode       @default(MANUAL)
++  provider                String            @default("manual")
++  providerAccountRef      String            @default("default")
++  providerCustomerRef     String?
++  providerSubscriptionRef String?
++  deviceLimit             Int?
++  features                Json              @default("{}")
++  currentPeriodStart      DateTime?
++  currentPeriodEnd        DateTime?
++  cancelAtPeriodEnd       Boolean           @default(false)
++  lastReconciledAt        DateTime?
++  createdAt               DateTime          @default(now())
++  updatedAt               DateTime          @updatedAt
++  organization            Organization      @relation(fields: [organizationId], references: [id], onDelete: Restrict)
++  plan                    BillingPlan       @relation(fields: [planId], references: [id], onDelete: Restrict)
++  invoices                BillingInvoice[]
++
++  @@unique([provider, providerAccountRef, mode, providerSubscriptionRef])
++  @@index([organizationId, current])
++}
++
++model BillingInvoice {
++  id                 String                   @id @default(cuid())
++  organizationId     String
++  subscriptionId     String
++  provider           String
++  providerAccountRef String
++  mode               BillingMode
++  providerInvoiceRef String
++  status             InvoiceState
++  currency           String
++  amountDueMinor     Int
++  amountPaidMinor    Int
++  createdAt          DateTime                 @default(now())
++  updatedAt          DateTime                 @updatedAt
++  organization       Organization             @relation(fields: [organizationId], references: [id], onDelete: Restrict)
++  subscription       OrganizationSubscription @relation(fields: [subscriptionId], references: [id], onDelete: Restrict)
++  payments           BillingPayment[]
++
++  @@unique([provider, providerAccountRef, mode, providerInvoiceRef])
++  @@index([organizationId, createdAt])
++}
++
++model BillingPayment {
++  id                 String         @id @default(cuid())
++  organizationId     String
++  invoiceId          String
++  provider           String
++  providerAccountRef String
++  mode               BillingMode
++  providerPaymentRef String
++  status             PaymentState
++  amountMinor        Int
++  currency           String
++  createdAt          DateTime       @default(now())
++  updatedAt          DateTime       @updatedAt
++  organization       Organization   @relation(fields: [organizationId], references: [id], onDelete: Restrict)
++  invoice            BillingInvoice @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
++
++  @@unique([provider, providerAccountRef, mode, providerPaymentRef])
++  @@index([organizationId, createdAt])
++}
++
++model BillingWebhookEvent {
++  id                      String       @id @default(cuid())
++  provider                String
++  providerAccountRef      String
++  mode                    BillingMode
++  providerEventRef        String
++  providerSubscriptionRef String
++  payloadHash             String
++  status                  WebhookState @default(RECEIVED)
++  attempts                Int          @default(0)
++  lastError               String?
++  receivedAt              DateTime     @default(now())
++  processedAt             DateTime?
++
++  @@unique([provider, providerAccountRef, mode, providerEventRef])
++  @@index([status, receivedAt])
++}
+diff --git a/scripts/platform-billing.test.cjs b/scripts/platform-billing.test.cjs
+new file mode 100644
+index 0000000..d391597
+--- /dev/null
++++ b/scripts/platform-billing.test.cjs
+@@ -0,0 +1,769 @@
++/* Integration tests use compiled NestJS code and an isolated, explicitly named database. */
++const { test, before, after } = require("node:test");
++const assert = require("node:assert/strict");
++const { createHmac, randomUUID } = require("node:crypto");
++require("reflect-metadata");
++const database = new URL(
++  process.env.ORION_TEST_DATABASE_URL ||
++    "postgresql://orion_test@127.0.0.1:55439/orion_platform_test",
++);
++if (
++  database.hostname !== "127.0.0.1" ||
++  database.pathname !== "/orion_platform_test"
++)
++  throw new Error("Tests require localhost /orion_platform_test");
++process.env.DATABASE_URL = database.href;
++process.env.JWT_SECRET = "isolated-test-jwt-secret-not-for-deployment";
++process.env.ORION_BILLING_TEST_ENABLED = "true";
++process.env.ORION_BILLING_TEST_SECRET =
++  "isolated-test-provider-secret-32-characters";
++process.env.S3_USE_LOCAL_STORAGE = "true";
++process.env.CLOUDWATCH_METRICS = "false";
++process.env.ORION_ENV = "test";
++process.env.NODE_ENV = "test";
++const { NestFactory } = require("@nestjs/core");
++const { ValidationPipe } = require("@nestjs/common");
++const { AppModule } = require("../apps/api/dist/app.module");
++const { PrismaService } = require("../apps/api/dist/prisma/prisma.service");
++const {
++  configuredCorsOrigins,
++  corsOriginAllowed,
++} = require("../apps/api/dist/common/config/cors");
++const bcrypt = require("bcryptjs");
++let app, prisma, base, orgA, orgB, plan, manual, providerSub;
++const suffix = randomUUID().slice(0, 8);
++const password = "TestStaff!2026";
++const users = {},
++  tokens = {},
++  legacy = {};
++async function call(path, method = "GET", token, body, extraHeaders = {}) {
++  const response = await fetch(`${base}/api${path}`, {
++    method,
++    headers: {
++      ...(token ? { Authorization: `Bearer ${token}` } : {}),
++      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
++      ...extraHeaders,
++    },
++    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
++  });
++  const text = await response.text();
++  let result;
++  try {
++    result = JSON.parse(text);
++  } catch {
++    result = text;
++  }
++  return { status: response.status, body: result, headers: response.headers };
++}
++async function ok(
++  path,
++  method,
++  token,
++  body,
++  status = method === "POST" ? 201 : 200,
++  extraHeaders,
++) {
++  const response = await call(path, method, token, body, extraHeaders);
++  assert.equal(response.status, status, JSON.stringify(response.body));
++  return response.body;
++}
++function snapshot(status = "ACTIVE", customerRef = "customer_test") {
++  return {
++    subscriptionRef: `sub_${suffix}`,
++    customerRef,
++    status,
++    currentPeriodStart: "2026-12-01T00:00:00Z",
++    currentPeriodEnd: "2027-01-01T00:00:00Z",
++    cancelAtPeriodEnd: false,
++    invoices: [
++      {
++        id: `invoice_${suffix}`,
++        status: "PAID",
++        currency: "INR",
++        amountDueMinor: 5000,
++        amountPaidMinor: 5000,
++        payments: [
++          { id: `payment_${suffix}`, status: "SUCCEEDED", amountMinor: 5000 },
++        ],
++      },
++    ],
++  };
++}
++function fixture(value) {
++  process.env.ORION_BILLING_TEST_SNAPSHOTS = JSON.stringify({
++    [`account_test:sub_${suffix}`]: value,
++  });
++}
++async function webhook(eventRef, overrides = {}, signatureOverride) {
++  const raw = JSON.stringify({
++    eventRef,
++    accountRef: "account_test",
++    subscriptionRef: `sub_${suffix}`,
++    ...overrides,
++  });
++  const time = Math.floor(Date.now() / 1000);
++  const signature =
++    signatureOverride ||
++    `t=${time},v1=${createHmac("sha256", process.env.ORION_BILLING_TEST_SECRET).update(`${time}.${raw}`).digest("hex")}`;
++  const response = await fetch(`${base}/api/platform/billing/webhooks/test`, {
++    method: "POST",
++    headers: {
++      "Content-Type": "application/json",
++      "x-orion-test-signature": signature,
++    },
++    body: raw,
++  });
++  return { status: response.status, body: await response.json() };
++}
++before(async () => {
++  app = await NestFactory.create(AppModule, { logger: false, rawBody: true });
++  app.setGlobalPrefix("api");
++  app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
++  const origins = configuredCorsOrigins(
++    "https://orion-spectra.com,https://staff.orion-spectra.com",
++    true,
++  );
++  app.enableCors({
++    origin: (origin, cb) => cb(null, corsOriginAllowed(origin, origins)),
++    credentials: false,
++  });
++  await app.listen(0, "127.0.0.1");
++  base = await app.getUrl();
++  prisma = app.get(PrismaService);
++  const hash = await bcrypt.hash(password, 4);
++  orgA = await prisma.organization.create({
++    data: {
++      name: "Tenant A",
++      slug: `test-a-${suffix}`,
++      status: "ACTIVE",
++      deviceLimit: 5,
++    },
++  });
++  orgB = await prisma.organization.create({
++    data: {
++      name: "Tenant B",
++      slug: `test-b-${suffix}`,
++      status: "ACTIVE",
++      deviceLimit: 5,
++    },
++  });
++  for (const role of [
++    "SUPER_ADMIN",
++    "PLATFORM_ADMIN",
++    "SALES",
++    "SUPPORT",
++    "CUSTOMER",
++  ]) {
++    users[role] = await prisma.user.create({
++      data: {
++        fullName: role,
++        email: `${role.toLowerCase()}-${suffix}@test.invalid`,
++        passwordHash: hash,
++        ...(role === "CUSTOMER" ? {} : { platformRole: role }),
++      },
++    });
++    if (role === "CUSTOMER")
++      await prisma.organizationMembership.create({
++        data: {
++          userId: users[role].id,
++          organizationId: orgA.id,
++          role: "ORG_ADMIN",
++        },
++      });
++    const session = await ok("/auth/login", "POST", null, {
++      email: users[role].email,
++      password,
++    });
++    legacy[role] = session.accessToken;
++    if (role !== "CUSTOMER")
++      tokens[role] = (
++        await ok("/platform/auth/login", "POST", null, {
++          email: users[role].email,
++          password,
++        })
++      ).accessToken;
++  }
++});
++after(async () => {
++  if (app) await app.close();
++  if (prisma) await prisma.$disconnect();
++});
++test("API authorization, tenant isolation, billing and webhook workflows", async (t) => {
++  await t.test(
++    "staff login excludes customers and never grants a customer scope",
++    async () => {
++      assert.equal(
++        (
++          await call("/platform/auth/login", "POST", null, {
++            email: users.CUSTOMER.email,
++            password,
++          })
++        ).status,
++        401,
++      );
++      await ok(
++        "/platform/organizations",
++        "GET",
++        legacy.CUSTOMER,
++        undefined,
++        403,
++      );
++      await ok(
++        "/client-data/devices",
++        "GET",
++        tokens.SUPER_ADMIN,
++        undefined,
++        403,
++        { "x-organization-id": orgA.id },
++      );
++      const me = await ok("/platform/auth/me", "GET", tokens.SUPPORT);
++      assert.equal(me.platformRole, "SUPPORT");
++      assert.equal(me.activeOrganization, undefined);
++    },
++  );
++  await t.test("all roles are enforced server-side", async () => {
++    for (const role of Object.keys(tokens)) {
++      await ok("/platform/organizations", "GET", tokens[role]);
++      await ok("/platform/billing/plans", "GET", tokens[role]);
++      await ok(
++        "/platform/users",
++        "GET",
++        tokens[role],
++        undefined,
++        ["SUPER_ADMIN", "PLATFORM_ADMIN"].includes(role) ? 200 : 403,
++      );
++      await ok(
++        `/platform/organizations/${orgA.id}/members`,
++        "GET",
++        tokens[role],
++        undefined,
++        role === "SALES" ? 403 : 200,
++      );
++      await ok(
++        "/platform/users",
++        "POST",
++        tokens[role],
++        {
++          fullName: "Test Staff",
++          email: `created-${role}-${suffix}@test.invalid`,
++          password,
++          platformRole: "SUPPORT",
++        },
++        role === "SUPER_ADMIN" ? 201 : 403,
++      );
++      if (["SALES", "SUPPORT"].includes(role)) {
++        await ok(
++          `/platform/organizations/${orgA.id}/activate`,
++          "PATCH",
++          tokens[role],
++          {},
++          403,
++        );
++        await ok("/platform/billing/plans", "POST", tokens[role], {}, 403);
++        assert.notEqual(
++          (
++            await call("/client-data/devices", "GET", legacy[role], undefined, {
++              "x-organization-id": orgB.id,
++            })
++          ).status,
++          200,
++        );
++      }
++    }
++  });
++  await t.test(
++    "customer membership and nested member ownership stay isolated",
++    async () => {
++      await ok(`/organizations/${orgA.id}`, "GET", legacy.CUSTOMER);
++      await ok(
++        `/organizations/${orgB.id}`,
++        "GET",
++        legacy.CUSTOMER,
++        undefined,
++        403,
++      );
++      const member = await prisma.organizationMembership.findFirst({
++        where: { userId: users.CUSTOMER.id },
++      });
++      await ok(
++        `/platform/organizations/${orgB.id}/members/${member.id}/permissions`,
++        "PATCH",
++        tokens.SUPER_ADMIN,
++        { permissions: [{ featureKey: "DASHBOARD", accessLevel: "VIEW" }] },
++        404,
++      );
++      assert.equal(
++        (
++          await prisma.organizationMembership.findUnique({
++            where: { id: member.id },
++          })
++        ).organizationId,
++        orgA.id,
++      );
++    },
++  );
++  await t.test(
++    "organization onboarding, first-admin links and member permissions work",
++    async () => {
++      const created = await ok(
++        "/platform/organizations",
++        "POST",
++        tokens.SALES,
++        { name: "New Client", slug: `onboard-${suffix}`, deviceLimit: 3 },
++        201,
++      );
++      const invite = await ok(
++        `/platform/organizations/${created.id}/first-admin-invitations`,
++        "POST",
++        tokens.SALES,
++        { fullName: "First Admin", email: `admin-${suffix}@test.invalid` },
++        201,
++      );
++      assert.equal(typeof invite.token, "string");
++      const visible = await ok(
++        `/platform/organizations/${created.id}/members`,
++        "GET",
++        tokens.SUPPORT,
++      );
++      assert.equal(visible.invitations[0].token, undefined);
++      const legacyVisible = await ok(
++        `/organizations/${created.id}`,
++        "GET",
++        legacy.SUPPORT,
++      );
++      assert.equal(legacyVisible.invitations[0].token, undefined);
++      await ok(
++        `/platform/organizations/${created.id}/activate`,
++        "PATCH",
++        tokens.PLATFORM_ADMIN,
++        {},
++      );
++      const member = await ok(
++        `/platform/organizations/${created.id}/members`,
++        "POST",
++        tokens.PLATFORM_ADMIN,
++        {
++          fullName: "Editor",
++          email: `editor-${suffix}@test.invalid`,
++          password,
++          permissions: [{ featureKey: "DASHBOARD", accessLevel: "VIEW" }],
++        },
++        201,
++      );
++      await ok(
++        `/platform/organizations/${created.id}/members/${member.id}/permissions`,
++        "PATCH",
++        tokens.PLATFORM_ADMIN,
++        { permissions: [{ featureKey: "ASSETS", accessLevel: "EDIT" }] },
++      );
++      assert.equal(
++        (
++          await prisma.membershipFeaturePermission.findFirst({
++            where: { membershipId: member.id },
++          })
++        ).accessLevel,
++        "EDIT",
++      );
++      await ok(
++        `/platform/organizations/${created.id}/members`,
++        "POST",
++        tokens.SUPER_ADMIN,
++        {
++          fullName: "Staff Hijack",
++          email: users.SUPER_ADMIN.email,
++          password: "Different!2026",
++          permissions: [],
++        },
++        409,
++      );
++      assert.ok(
++        await bcrypt.compare(
++          password,
++          (
++            await prisma.user.findUnique({
++              where: { id: users.SUPER_ADMIN.id },
++            })
++          ).passwordHash,
++        ),
++      );
++    },
++  );
++  await t.test(
++    "role changes and suspension take effect on existing tokens",
++    async () => {
++      await prisma.user.update({
++        where: { id: users.PLATFORM_ADMIN.id },
++        data: { platformRole: "SUPPORT" },
++      });
++      await ok("/platform/users", "GET", tokens.PLATFORM_ADMIN, undefined, 403);
++      await prisma.user.update({
++        where: { id: users.PLATFORM_ADMIN.id },
++        data: { platformRole: "PLATFORM_ADMIN", status: "SUSPENDED" },
++      });
++      await ok(
++        "/platform/auth/me",
++        "GET",
++        tokens.PLATFORM_ADMIN,
++        undefined,
++        401,
++      );
++      await prisma.user.update({
++        where: { id: users.PLATFORM_ADMIN.id },
++        data: { status: "ACTIVE" },
++      });
++    },
++  );
++  await t.test(
++    "CORS permits configured origins and native requests only",
++    async () => {
++      const allowed = await call(
++        "/platform/auth/me",
++        "GET",
++        tokens.SUPPORT,
++        undefined,
++        { Origin: "https://staff.orion-spectra.com" },
++      );
++      assert.equal(
++        allowed.headers.get("access-control-allow-origin"),
++        "https://staff.orion-spectra.com",
++      );
++      const blocked = await call(
++        "/platform/auth/me",
++        "GET",
++        tokens.SUPPORT,
++        undefined,
++        { Origin: "https://untrusted.invalid" },
++      );
++      assert.equal(blocked.headers.get("access-control-allow-origin"), null);
++      await ok("/platform/auth/me", "GET", tokens.SUPPORT);
++    },
++  );
++  await t.test(
++    "concurrent legacy device creation and pairing obey the same quota lock",
++    async () => {
++      const org = await prisma.organization.create({
++        data: {
++          name: "Quota",
++          slug: `quota-${suffix}`,
++          status: "ACTIVE",
++          deviceLimit: 1,
++        },
++      });
++      const headers = { "x-organization-id": org.id };
++      const created = await Promise.all(
++        ["one", "two"].map((name) =>
++          call(
++            "/client-data/devices",
++            "POST",
++            legacy.SUPER_ADMIN,
++            { name, location: "Test" },
++            headers,
++          ),
++        ),
++      );
++      assert.deepEqual(created.map((r) => r.status).sort(), [201, 403]);
++      assert.equal(
++        await prisma.device.count({ where: { organizationId: org.id } }),
++        1,
++      );
++      await prisma.device.deleteMany({ where: { organizationId: org.id } });
++      const codes = [suffix.slice(0, 5).toUpperCase() + "A", suffix.slice(0, 5).toUpperCase() + "B"];
++      await prisma.device.createMany({
++        data: codes.map((pairingCode) => ({
++          name: `Unpaired ${pairingCode} ${suffix}`,
++          pairingCode,
++          isPaired: false,
++        })),
++      });
++      const paired = await Promise.all(
++        codes.map((pairingCode, i) =>
++          call(
++            "/client-data/devices/pair",
++            "POST",
++            legacy.SUPER_ADMIN,
++            { pairingCode, name: `Paired ${i}` },
++            headers,
++          ),
++        ),
++      );
++      assert.deepEqual(paired.map((r) => r.status).sort(), [201, 403]);
++      assert.equal(
++        await prisma.device.count({ where: { organizationId: org.id } }),
++        1,
++      );
++    },
++  );
++  await t.test(
++    "plans, manual subscriptions and entitlements are transactional",
++    async () => {
++      const planBody = {
++        code: `business-${suffix}`,
++        version: 1,
++        name: "Business",
++        currency: "INR",
++        amountMinor: 5000,
++        interval: "MONTH",
++        deviceLimit: 2,
++        features: { support: true },
++      };
++      plan = await ok(
++        "/platform/billing/plans",
++        "POST",
++        tokens.PLATFORM_ADMIN,
++        planBody,
++        201,
++      );
++      manual = await ok(
++        "/platform/billing/subscriptions",
++        "POST",
++        tokens.SUPER_ADMIN,
++        {
++          organizationId: orgA.id,
++          planId: plan.id,
++          status: "TRIALING",
++          reason: "Explicit test enrollment",
++        },
++        201,
++      );
++      assert.equal(
++        (await prisma.organization.findUnique({ where: { id: orgA.id } }))
++          .deviceLimit,
++        2,
++      );
++      assert.equal(
++        (await prisma.organization.findUnique({ where: { id: orgB.id } }))
++          .deviceLimit,
++        5,
++      );
++      await ok(
++        "/platform/billing/subscriptions",
++        "POST",
++        tokens.SUPER_ADMIN,
++        {
++          organizationId: orgA.id,
++          planId: plan.id,
++          status: "ACTIVE",
++          reason: "Duplicate",
++        },
++        409,
++      );
++      await ok(
++        `/platform/billing/subscriptions/${manual.id}`,
++        "PATCH",
++        tokens.PLATFORM_ADMIN,
++        { status: "ACTIVE", deviceLimit: 3, reason: "Upgrade test" },
++      );
++      await ok(
++        `/platform/organizations/${orgA.id}`,
++        "PATCH",
++        tokens.PLATFORM_ADMIN,
++        { deviceLimit: 4 },
++      );
++      assert.equal(
++        (
++          await prisma.organizationSubscription.findUnique({
++            where: { id: manual.id },
++          })
++        ).deviceLimit,
++        4,
++      );
++      await ok(
++        `/platform/billing/subscriptions/${manual.id}`,
++        "PATCH",
++        tokens.PLATFORM_ADMIN,
++        { status: "CANCELED", reason: "Cancel test" },
++      );
++      assert.equal(
++        (await prisma.organization.findUnique({ where: { id: orgA.id } }))
++          .status,
++        "ACTIVE",
++      );
++      assert.equal(
++        (await prisma.organization.findUnique({ where: { id: orgA.id } }))
++          .deviceLimit,
++        4,
++      );
++      await ok(
++        `/platform/billing/subscriptions/${manual.id}`,
++        "PATCH",
++        tokens.PLATFORM_ADMIN,
++        { status: "ACTIVE", reason: "Reopen" },
++        409,
++      );
++      assert.ok(
++        await prisma.auditLog.count({
++          where: {
++            organizationId: orgA.id,
++            action: { startsWith: "billing." },
++          },
++        }),
++      );
++    },
++  );
++  await t.test(
++    "verified webhooks converge provider state and deduplicate concurrent retries",
++    async () => {
++      providerSub = await ok(
++        "/platform/billing/subscriptions",
++        "POST",
++        tokens.SUPER_ADMIN,
++        {
++          organizationId: orgB.id,
++          planId: plan.id,
++          status: "ACTIVE",
++          mode: "TEST",
++          providerAccountRef: "account_test",
++          providerCustomerRef: "customer_test",
++          providerSubscriptionRef: `sub_${suffix}`,
++          reason: "Bind fixture provider",
++        },
++        201,
++      );
++      fixture(snapshot());
++      const count = await prisma.billingWebhookEvent.count();
++      assert.equal((await webhook(`bad_${suffix}`, {}, "invalid")).status, 401);
++      assert.equal(await prisma.billingWebhookEvent.count(), count);
++      const deliveries = await Promise.all([
++        webhook(`paid_${suffix}`),
++        webhook(`paid_${suffix}`),
++      ]);
++      assert.deepEqual(
++        deliveries.map((r) => r.status),
++        [200, 200],
++      );
++      assert.equal(
++        await prisma.billingInvoice.count({
++          where: { subscriptionId: providerSub.id },
++        }),
++        1,
++      );
++      assert.equal(
++        await prisma.billingPayment.count({
++          where: { organizationId: orgB.id },
++        }),
++        1,
++      );
++      assert.equal(
++        await prisma.auditLog.count({
++          where: {
++            targetId: providerSub.id,
++            action: "billing.subscription.reconciled",
++          },
++        }),
++        1,
++      );
++      const receipt = await prisma.billingWebhookEvent.findFirst({
++        where: { providerEventRef: `paid_${suffix}` },
++      });
++      assert.equal(receipt.status, "PROCESSED");
++      assert.equal(receipt.attempts, 1);
++      assert.equal(
++        (await webhook(`paid_${suffix}`, { subscriptionRef: "different" }))
++          .status,
++        409,
++      );
++    },
++  );
++  await t.test(
++    "failed events can retry and reordered events fetch authoritative current state",
++    async () => {
++      delete process.env.ORION_BILLING_TEST_SNAPSHOTS;
++      assert.equal((await webhook(`retry_${suffix}`)).status, 503);
++      fixture(snapshot("PAST_DUE"));
++      assert.equal((await webhook(`retry_${suffix}`)).status, 200);
++      assert.equal(
++        (
++          await prisma.organizationSubscription.findUnique({
++            where: { id: providerSub.id },
++          })
++        ).status,
++        "PAST_DUE",
++      );
++      const event = await prisma.billingWebhookEvent.findFirst({
++        where: { providerEventRef: `retry_${suffix}` },
++      });
++      assert.equal(event.attempts, 2);
++      fixture(snapshot("ACTIVE"));
++      assert.equal((await webhook(`older_notification_${suffix}`)).status, 200);
++      assert.equal(
++        (
++          await prisma.organizationSubscription.findUnique({
++            where: { id: providerSub.id },
++          })
++        ).status,
++        "ACTIVE",
++      );
++    },
++  );
++  await t.test(
++    "provider tenant mismatches roll back invoices, payments and lifecycle changes",
++    async () => {
++      fixture(snapshot("CANCELED", "foreign_customer"));
++      assert.equal((await webhook(`mismatch_${suffix}`)).status, 409);
++      assert.equal(
++        (
++          await prisma.organizationSubscription.findUnique({
++            where: { id: providerSub.id },
++          })
++        ).status,
++        "ACTIVE",
++      );
++      fixture(snapshot("UNPAID"));
++      await ok(
++        `/platform/billing/subscriptions/${providerSub.id}/reconcile`,
++        "POST",
++        tokens.PLATFORM_ADMIN,
++        undefined,
++        201,
++      );
++      assert.equal(
++        (
++          await prisma.billingWebhookEvent.findFirst({
++            where: { providerEventRef: `mismatch_${suffix}` },
++          })
++        ).status,
++        "PROCESSED",
++      );
++      assert.equal(
++        (
++          await prisma.organizationSubscription.findUnique({
++            where: { id: providerSub.id },
++          })
++        ).status,
++        "UNPAID",
++      );
++      assert.equal(
++        (await prisma.organization.findUnique({ where: { id: orgB.id } }))
++          .status,
++        "ACTIVE",
++      );
++    },
++  );
++  await t.test("enrollment below existing usage rolls back all billing and allowance changes", async () => {
++    const org = await prisma.organization.create({data:{name:'Usage lock',slug:`usage-${suffix}`,status:'ACTIVE',deviceLimit:5}});
++    await prisma.device.createMany({data:[1,2,3].map(i=>({name:`Usage ${i}`,organizationId:org.id}))});
++    await ok('/platform/billing/subscriptions','POST',tokens.SUPER_ADMIN,{organizationId:org.id,planId:plan.id,status:'ACTIVE',reason:'Below usage'},400);
++    assert.equal(await prisma.organizationSubscription.count({where:{organizationId:org.id}}),0);
++    assert.equal((await prisma.organization.findUnique({where:{id:org.id}})).deviceLimit,5);
++  });
++  await t.test("a provider invoice cannot be reassigned to another tenant", async () => {
++    const org = await prisma.organization.create({data:{name:'Invoice isolation',slug:`invoice-${suffix}`,status:'ACTIVE'}});
++    const ref=`sub_collision_${suffix}`;
++    const sub=await ok('/platform/billing/subscriptions','POST',tokens.SUPER_ADMIN,{organizationId:org.id,planId:plan.id,status:'ACTIVE',mode:'TEST',providerAccountRef:'account_test',providerCustomerRef:'collision_customer',providerSubscriptionRef:ref,reason:'Collision test'},201);
++    process.env.ORION_BILLING_TEST_SNAPSHOTS=JSON.stringify({[`account_test:${ref}`]:{...snapshot(),subscriptionRef:ref,customerRef:'collision_customer'}});
++    assert.equal((await webhook(`invoice_collision_${suffix}`,{subscriptionRef:ref})).status,409);
++    assert.equal(await prisma.billingInvoice.count({where:{subscriptionId:sub.id}}),0);
++    assert.equal((await prisma.billingInvoice.findFirst({where:{providerInvoiceRef:`invoice_${suffix}`}})).subscriptionId,providerSub.id);
++  });
++  await t.test(
++    "test provider is disabled in production even if enabled by configuration",
++    async () => {
++      process.env.NODE_ENV = "production";
++      assert.equal((await webhook(`production_${suffix}`)).status, 503);
++      process.env.NODE_ENV = "test";
++      process.env.ORION_ENV = "production";
++      assert.equal((await webhook(`production_env_${suffix}`)).status, 503);
++      process.env.ORION_ENV = "test";
++    },
++  );
++});
+diff --git a/scripts/reconcile-billing.cjs b/scripts/reconcile-billing.cjs
+new file mode 100644
+index 0000000..9673b7d
+--- /dev/null
++++ b/scripts/reconcile-billing.cjs
+@@ -0,0 +1,66 @@
++require("reflect-metadata");
++require("../apps/api/dist/load-env");
++const { NestFactory } = require("@nestjs/core");
++const { AppModule } = require("../apps/api/dist/app.module");
++const { PrismaService } = require("../apps/api/dist/prisma/prisma.service");
++const { BillingService } = require("../apps/api/dist/billing/billing.service");
++function arg(name) {
++  const i = process.argv.indexOf(name);
++  return i < 0 ? undefined : process.argv[i + 1];
++}
++async function main() {
++  const email = arg("--actor-email");
++  const id = arg("--subscription");
++  const all = process.argv.includes("--all");
++  if (!email || (!id && !all) || (id && all))
++    throw new Error(
++      "Usage: npm run billing:reconcile -- --actor-email staff@example.com (--subscription ID | --all)",
++    );
++  const app = await NestFactory.createApplicationContext(AppModule, {
++    logger: ["error", "warn"],
++  });
++  try {
++    const prisma = app.get(PrismaService);
++    const billing = app.get(BillingService);
++    const user = await prisma.user.findUnique({
++      where: { email: email.toLowerCase() },
++    });
++    if (
++      !user ||
++      user.status !== "ACTIVE" ||
++      !["SUPER_ADMIN", "PLATFORM_ADMIN"].includes(user.platformRole)
++    )
++      throw new Error(
++        "An active platform administrator is required for audit attribution",
++      );
++    const actor = {
++      userId: user.id,
++      email: user.email,
++      fullName: user.fullName,
++      platformRole: user.platformRole,
++    };
++    const rows = id
++      ? [{ id }]
++      : await prisma.organizationSubscription.findMany({
++          where: { mode: { not: "MANUAL" }, current: true },
++          select: { id: true },
++        });
++    let failed = 0;
++    for (const row of rows) {
++      try {
++        await billing.reconcile(actor, row.id);
++        console.log(`Reconciled ${row.id}`);
++      } catch (error) {
++        failed++;
++        console.error(`Failed ${row.id}: ${error.message}`);
++      }
++    }
++    if (failed) process.exitCode = 1;
++  } finally {
++    await app.close();
++  }
++}
++main().catch((error) => {
++  console.error(error.message);
++  process.exitCode = 1;
++});
+diff --git a/scripts/send-billing-test-event.cjs b/scripts/send-billing-test-event.cjs
+new file mode 100644
+index 0000000..5eb4dfd
+--- /dev/null
++++ b/scripts/send-billing-test-event.cjs
+@@ -0,0 +1,44 @@
++const { createHmac } = require("node:crypto");
++function arg(name) {
++  const i = process.argv.indexOf(name);
++  return i < 0 ? undefined : process.argv[i + 1];
++}
++async function main() {
++  const api = new URL(process.env.API_PUBLIC_URL || "http://localhost:3001");
++  if (!["localhost", "127.0.0.1"].includes(api.hostname))
++    throw new Error("Test events may only be sent to a local API");
++  const secret = process.env.ORION_BILLING_TEST_SECRET;
++  if (!secret || secret.length < 32)
++    throw new Error(
++      "Set ORION_BILLING_TEST_SECRET to the same test secret as the API",
++    );
++  const event = {
++    eventRef: arg("--event"),
++    accountRef: arg("--account"),
++    subscriptionRef: arg("--subscription"),
++  };
++  if (Object.values(event).some((v) => !v))
++    throw new Error(
++      "Provide --event EVENT --account ACCOUNT --subscription PROVIDER_SUBSCRIPTION",
++    );
++  const raw = JSON.stringify(event);
++  const time = Math.floor(Date.now() / 1000);
++  const signature = `t=${time},v1=${createHmac("sha256", secret).update(`${time}.${raw}`).digest("hex")}`;
++  const response = await fetch(
++    new URL("/api/platform/billing/webhooks/test", api),
++    {
++      method: "POST",
++      headers: {
++        "Content-Type": "application/json",
++        "x-orion-test-signature": signature,
++      },
++      body: raw,
++    },
++  );
++  console.log(response.status, await response.text());
++  if (!response.ok) process.exitCode = 1;
++}
++main().catch((e) => {
++  console.error(e.message);
++  process.exitCode = 1;
++});

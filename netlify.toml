@@ -1,0 +1,10 @@
+[build]
+  command = "npm run build"
+  publish = ".next"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+# Next.js is handled by Netlify's automatically managed OpenNext adapter.
+# Set application variables and secrets in Netlify's environment settings,
+# including the Functions scope. Values here are build-time only.
