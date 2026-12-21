@@ -122,3 +122,10 @@ test("login body size is bounded without relying on Content-Length", async () =>
     RequestTooLarge,
   );
 });
+
+test("fleet monitor forwarding is read-only", () => {
+  assert.equal(allowed("devices", "GET"), true);
+  for (const method of ["POST", "PUT", "PATCH", "DELETE"])
+    assert.equal(allowed("devices", method), false);
+  assert.equal(allowed("devices/device-1/reboot", "POST"), false);
+});

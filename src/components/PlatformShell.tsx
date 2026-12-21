@@ -4,6 +4,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import {
   Building2,
+  Monitor,
   Users,
   LayoutDashboard,
   CreditCard,
@@ -26,6 +27,7 @@ import { canReadTeam, isAdmin } from "@/lib/roles";
 const nav = [
   { label: "Overview", href: "/platform", icon: LayoutDashboard },
   { label: "Organizations", href: "/platform/organizations", icon: Building2 },
+  { label: "Devices", href: "/platform/devices", icon: Monitor },
   { label: "Team", href: "/platform/team", icon: Users, admin: true },
   { label: "Billing", href: "/platform/billing", icon: CreditCard },
   {

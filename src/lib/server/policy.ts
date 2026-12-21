@@ -1,6 +1,7 @@
 // Deliberately independent of Next.js so the forwarding boundary can be tested.
 const id = "[A-Za-z0-9_-]+";
 const rules: Array<[RegExp, string[]]> = [
+  [/^devices$/, ["GET"]],
   [/^organizations$/, ["GET", "POST"]],
   [new RegExp(`^organizations/${id}$`), ["GET", "PATCH"]],
   [new RegExp(`^organizations/${id}/activate$`), ["PATCH"]],

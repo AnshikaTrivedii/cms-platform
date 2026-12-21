@@ -36,3 +36,26 @@ The original repository's changes currently exist in the local dev working tree 
 Confirm Render `/api/ready` returns 200, then open the Netlify `/login` page and sign in with an existing active platform account. Confirm session JSON and browser storage contain no API bearer token. Check organization/team permissions and billing reads, and verify the existing customer login/player workflows separately. A 404 from `/api/platform/auth/me` indicates an API deployment missing the patches; a 401 without a session is expected. A 403 during a mutation can indicate an incorrect STAFF_APP_ORIGIN or CSRF token. Session-unavailable responses also warrant checking Functions-scoped variables and Render connectivity.
 
 This setup has been prepared locally; no Netlify site or Render deployment was created or changed by these configuration edits.
+
+## Diagnosing a 503 from /api/session
+
+For a first visit with no login cookie, this endpoint initializes the encrypted session and validates the hosting settings before it needs to query the API. A 503 at that point can be caused by missing Functions-scoped configuration, invalid URL formats, a short session password, or an unavailable external secret store. A healthy Render readiness check does not validate the Netlify session configuration.
+
+Configure variables for the context serving the URL you are opening. The main `*.netlify.app` address normally uses the Production context, even if you are using the site only for development/testing. Include Functions scope (or all scopes) and trigger a new deploy after changing settings. Do not put these runtime settings only in netlify.toml.
+
+The session endpoint now returns a non-secret `code` with failures; the matching fixed explanation is logged as `Staff session unavailable`. This diagnostic code requires deploying the latest source:
+
+| Code | Check |
+|---|---|
+| SESSION_SECRET_MISSING | Set SESSION_PASSWORD in Functions scope for this deploy context. |
+| SESSION_PASSWORD_INVALID | Use a random value of at least 32 characters. |
+| STAFF_APP_ORIGIN_INVALID | Supply the exact HTTPS site origin. |
+| ORION_API_URL_MISSING | Set the existing Render origin in Functions scope. |
+| ORION_API_URL_INVALID | Remove /api, credentials, query strings and other paths. |
+| ORION_API_URL_HTTPS_REQUIRED | Use HTTPS on the hosted dev/test API. |
+| SERVER_URL_INVALID | Check both configured URLs for a valid scheme/hostname. |
+| SESSION_SECRET_ACCESS_FAILED | On Netlify, use SESSION_PASSWORD rather than an AWS Secrets Manager reference unless runtime AWS access was deliberately configured. |
+| SESSION_SECRET_INVALID | Check the configured external session secret's minimum length. |
+| SESSION_UNAVAILABLE | Check function logs and connectivity; arbitrary exception text is intentionally not returned or logged. |
+
+Never send session passwords, bearer tokens, or database credentials when reporting the error. The request path, code, deployment context and non-secret URLs are sufficient to begin troubleshooting.

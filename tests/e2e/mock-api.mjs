@@ -89,6 +89,77 @@ http
       organizations.push(org);
       return send(res, 201, org);
     }
+    if (path?.split("?")[0] === "devices") {
+      if (req.method !== "GET") return send(res, 404, { message: "Not found" });
+      const query = new URL(req.url, "http://localhost").searchParams;
+      const tenant = { id: "org-b", name: "Bluebird Retail", slug: "bluebird" };
+      const common = {
+        isPaired: true,
+        location: "Front lobby",
+        ip: "192.0.2.1",
+        playerVersion: "1.8.0",
+        androidVersion: "13",
+        deviceModel: "Test screen",
+        cpu: 14,
+        ram: 32,
+        temp: 38,
+        networkStatus: "CONNECTED",
+        playbackStatus: "PLAYING",
+        assignment: "Lobby playlist",
+        currentContent: "Welcome.mp4",
+        lastSeenAt: new Date().toISOString(),
+      };
+      const fleet = [
+        {
+          ...common,
+          id: "device-a",
+          name: "Lobby Screen",
+          status: "online",
+          organization: organizations[0],
+        },
+        {
+          ...common,
+          id: "device-b",
+          name: "Retail Screen",
+          status: "offline",
+          organization: tenant,
+          lastSeenAt: "2026-01-01T00:00:00Z",
+        },
+        {
+          ...common,
+          id: "device-c",
+          name: "Unassigned Screen",
+          status: "unpaired",
+          organization: null,
+          isPaired: false,
+          lastSeenAt: null,
+        },
+      ];
+      const items = fleet.filter(
+        (device) =>
+          (!query.get("organizationId") ||
+            (query.get("organizationId") === "unassigned"
+              ? device.organization === null
+              : device.organization?.id === query.get("organizationId"))) &&
+          (!query.get("status") ||
+            query.get("status") === "all" ||
+            device.status === query.get("status")) &&
+          (!query.get("q") ||
+            [device.name, device.organization?.name]
+              .join(" ")
+              .toLowerCase()
+              .includes(query.get("q").toLowerCase())),
+      );
+      return send(res, 200, {
+        items,
+        total: items.length,
+        page: 1,
+        pageSize: 50,
+        summary: { total: 3, online: 1, offline: 1, warning: 0, unpaired: 1 },
+        organizations: [organizations[0], tenant],
+        updatedAt: new Date().toISOString(),
+      });
+    }
     const match = /^organizations\/([^/]+)(.*)$/.exec(path || "");
     if (match) {
       const org = organizations.find((o) => o.id === match[1]);

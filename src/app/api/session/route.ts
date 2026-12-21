@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { sessionFailure } from "@/lib/server/session-diagnostics";
 import {
   session,
   identity,
@@ -29,14 +30,13 @@ export async function GET() {
       { headers: privateHeaders },
     );
   } catch (error) {
-    console.error(
-      "Staff session unavailable",
-      error instanceof Error ? error.name : "Error",
-    );
+    const failure = sessionFailure(error);
+    console.error("Staff session unavailable", failure);
     return NextResponse.json(
       {
         message:
           "Session unavailable. Check server configuration and API connectivity.",
+        code: failure.code,
       },
       { status: 503, headers: privateHeaders },
     );

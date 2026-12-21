@@ -108,8 +108,12 @@ test("super admin creates staff and billing records", async ({ page }) => {
   await page
     .getByRole("button", { name: "Assign subscription", exact: true })
     .click();
-  await page.getByRole("combobox", { name: "Organization", exact: true }).selectOption("org-a");
-  await page.getByRole("combobox", { name: "Plan version", exact: true }).selectOption("plan-1");
+  await page
+    .getByRole("combobox", { name: "Organization", exact: true })
+    .selectOption("org-a");
+  await page
+    .getByRole("combobox", { name: "Plan version", exact: true })
+    .selectOption("plan-1");
   await page
     .getByLabel("Audit reason", { exact: true })
     .fill("Client onboarding");
@@ -156,4 +160,75 @@ test("BFF strips caller bearer tokens and organization headers", async ({
   const last = captured.at(-1);
   expect(last.authorization).toBe("Bearer fixture:SUPER_ADMIN");
   expect(last.organization).toBe(null);
+});
+
+test("staff can monitor devices across organizations and filter the fleet", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await login(page, "SUPPORT");
+  await page.getByRole("link", { name: "Devices", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Devices", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("cell", { name: "Lobby Screen", exact: false }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("cell", { name: "Retail Screen", exact: false }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("cell", { name: "Not assigned", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("combobox", { name: "Organization", exact: true })
+    .selectOption("org-b");
+  await expect(
+    page.getByRole("cell", { name: "Retail Screen", exact: false }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("cell", { name: "Lobby Screen", exact: false }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: "Reset", exact: true }).click();
+  await expect(page.getByRole("cell", { name: "Retail Screen", exact: false })).toBeVisible();
+  const automaticRefresh = page.waitForResponse(response => response.url().includes("/api/gateway/devices?") && response.status() === 200);
+  await page.clock.fastForward(31_000);
+  await automaticRefresh;
+  await page
+    .getByRole("combobox", { name: "Status", exact: true })
+    .selectOption("online");
+  await expect(
+    page.getByRole("cell", { name: "Lobby Screen", exact: false }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("cell", { name: "Retail Screen", exact: false }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: "Reset", exact: true }).click();
+  await page.getByRole("searchbox", { name: "Search devices" }).fill("No match");
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+  await expect(
+    page.getByText("No devices match these filters.", { exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Reset", exact: true }).click();
+  await page
+    .getByRole("checkbox", { name: "Refresh every 30 seconds" })
+    .uncheck();
+  await page.getByRole("button", { name: "Refresh now", exact: true }).click();
+  await expect(
+    page.getByRole("cell", { name: "Retail Screen", exact: false }),
+  ).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(
+    page.getByRole("link", { name: "Devices", exact: true }),
+  ).not.toBeInViewport();
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  ).toBe(true);
+  await page.screenshot({
+    path: "test-results/device-monitor-mobile.png",
+    fullPage: true,
+    animations: "disabled",
+  });
 });
