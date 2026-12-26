@@ -156,45 +156,47 @@ export default function PlayerReleasesPage() {
     (release) => release.status === "ACTIVE",
   );
   return (
-    <div style={{ display: "grid", gap: 22 }}>
-      <header>
-        <h1 style={{ fontSize: "1.9rem", fontWeight: 800 }}>Player releases</h1>
-        <p style={{ color: "hsl(var(--text-muted))" }}>
-          Upload a production signed APK, verify it, then activate it for every
-          online player. Players install at the next asset boundary and report
-          their result here.
-        </p>
+    <div className="stack">
+      <header className="page-heading">
+        <div>
+          <h1>Player releases</h1>
+          <p>
+            Manage Android player updates and track which devices have installed
+            them.
+          </p>
+        </div>
       </header>
       {canPublish && (
-        <section
-          className="glass-panel"
-          style={{ padding: 24, display: "grid", gap: 12 }}
-        >
-          <h2 style={{ fontSize: "1.1rem" }}>Upload release</h2>
-          <input
-            type="file"
-            accept=".apk,application/vnd.android.package-archive"
-            onChange={(event) => setFile(event.target.files?.[0] ?? null)}
-          />
-          <textarea
-            placeholder="Release notes"
-            value={notes}
-            onChange={(event) => setNotes(event.target.value)}
-            maxLength={2000}
-            rows={3}
-            style={{
-              padding: 12,
-              borderRadius: 10,
-              color: "inherit",
-              background: "transparent",
-            }}
-          />
+        <section className="glass-panel stack">
+          <div>
+            <h2>Upload release</h2>
+            <p>
+              Choose a production-signed APK. After verification, you can
+              release it to online players.
+            </p>
+          </div>
+          <label>
+            Android app file (.apk)
+            <input
+              type="file"
+              accept=".apk,application/vnd.android.package-archive"
+              onChange={(event) => setFile(event.target.files?.[0] ?? null)}
+            />
+          </label>
+          <label>
+            Release notes (optional)
+            <textarea
+              value={notes}
+              onChange={(event) => setNotes(event.target.value)}
+              maxLength={2000}
+              rows={3}
+            />
+          </label>
           <button
             className="btn-primary"
             type="button"
             disabled={!file || busy}
             onClick={() => void upload()}
-            style={{ width: "fit-content" }}
           >
             {busy ? "Working…" : "Upload and verify APK"}
           </button>

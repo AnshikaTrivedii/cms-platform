@@ -2,7 +2,7 @@
 import { useEffect, useState } from "react";
 import { useAuth } from "@/components/AuthProvider";
 import { apiRequest } from "@/lib/api";
-import { isAdmin, type PlatformRole } from "@/lib/roles";
+import { isAdmin, roleLabels, type PlatformRole } from "@/lib/roles";
 import { useAction, Status, Empty } from "@/components/FormParts";
 type Staff = {
   id: string;
@@ -14,6 +14,7 @@ type Staff = {
 export default function Team() {
   const { user } = useAuth();
   const [staff, setStaff] = useState<Staff[] | null>(null);
+  const [showCreate, setShowCreate] = useState(false);
   const { run, busy, error } = useAction();
   const load = async () =>
     setStaff(await apiRequest<Staff[]>("/api/platform/users"));
@@ -26,19 +27,30 @@ export default function Team() {
     <div className="stack">
       <div className="page-heading">
         <div>
-          <h1>Internal team</h1>
-          <p>Staff access across Orion Platform.</p>
+          <h1>Team</h1>
+          <p>View Orion staff accounts and the access each person has.</p>
         </div>
-        <button disabled={busy} onClick={() => void run(load)}>
-          Refresh
-        </button>
+        <div className="row">
+          <button disabled={busy} onClick={() => void run(load)}>
+            Refresh
+          </button>
+          {user?.platformRole === "SUPER_ADMIN" && (
+            <button
+              className="btn-primary"
+              aria-expanded={showCreate}
+              onClick={() => setShowCreate(!showCreate)}
+            >
+              Add staff account
+            </button>
+          )}
+        </div>
       </div>
       {error && (
         <div role="alert" className="notice error">
           {error}
         </div>
       )}
-      {user?.platformRole === "SUPER_ADMIN" && (
+      {user?.platformRole === "SUPER_ADMIN" && showCreate && (
         <form
           className="glass-panel stack"
           onSubmit={(e) => {
@@ -51,11 +63,12 @@ export default function Team() {
                 body: JSON.stringify(Object.fromEntries(fields)),
               });
               form.reset();
+              setShowCreate(false);
               await load();
             }, "Staff account created");
           }}
         >
-          <h3>Add staff account</h3>
+          <h2>Add staff account</h2>
           <div className="form-grid">
             <label>
               Full name
@@ -77,16 +90,32 @@ export default function Team() {
             </label>
             <label>
               Platform role
-              <select name="platformRole">
-                <option>PLATFORM_ADMIN</option>
-                <option>SALES</option>
-                <option>SUPPORT</option>
+              <select name="platformRole" required defaultValue="">
+                <option value="" disabled>
+                  Choose a role
+                </option>
+                {(["PLATFORM_ADMIN", "SALES", "SUPPORT"] as const).map(
+                  (role) => (
+                    <option key={role} value={role}>
+                      {roleLabels[role]}
+                    </option>
+                  ),
+                )}
               </select>
             </label>
           </div>
-          <button disabled={busy} className="btn-primary">
-            Create staff account
-          </button>
+          <div className="form-footer">
+            <button disabled={busy} className="btn-primary">
+              {busy ? "Creating…" : "Create staff account"}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setShowCreate(false)}
+            >
+              Cancel
+            </button>
+          </div>
         </form>
       )}
       <section className="glass-panel">
@@ -95,7 +124,13 @@ export default function Team() {
           <span className="muted">{staff?.length ?? "—"} accounts</span>
         </div>
         {!staff ? (
-          <Empty text="Loading staff…" />
+          <Empty
+            text={
+              error
+                ? "Use Refresh to try loading staff accounts again."
+                : "Loading staff…"
+            }
+          />
         ) : staff.length === 0 ? (
           <Empty text="No staff accounts found." />
         ) : (
@@ -115,7 +150,7 @@ export default function Team() {
                       <strong>{person.fullName}</strong>
                       <small>{person.email}</small>
                     </td>
-                    <td>{person.platformRole.replaceAll("_", " ")}</td>
+                    <td>{roleLabels[person.platformRole]}</td>
                     <td>
                       <Status>{person.status}</Status>
                     </td>

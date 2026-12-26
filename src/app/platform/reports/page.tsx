@@ -1,19 +1,18 @@
+import Link from "next/link";
+
 export default function Page() {
   return (
     <div className="stack">
-      <div className="page-heading">
-        <div>
-          <h1>Reports</h1>
-          <p>Internal operations</p>
-        </div>
-      </div>
-      <section className="glass-panel">
+      <h1>Reports</h1>
+      <section className="glass-panel stack">
         <span className="badge">NOT YET AVAILABLE</span>
-        <h2>Reports</h2>
         <p>
-          Platform reporting is planned. No demo figures are presented as live
-          data.
+          Platform reporting is planned. You can see current device counts on
+          the overview.
         </p>
+        <Link className="btn-outline" href="/platform">
+          Back to overview
+        </Link>
       </section>
     </div>
   );

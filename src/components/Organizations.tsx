@@ -1,10 +1,18 @@
 "use client";
-import { useCallback, useEffect, useState } from "react";
-import { Building2, Plus, Users, Copy, Monitor } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Building2,
+  ChevronDown,
+  Plus,
+  Users,
+  Copy,
+  Monitor,
+} from "lucide-react";
 import { toast } from "react-hot-toast";
 import { useAuth } from "./AuthProvider";
 import { apiRequest } from "@/lib/api";
 import { canCreateOrganization, canReadMembers, isAdmin } from "@/lib/roles";
+import { displayLabel, nameCode } from "@/lib/display";
 import { Empty, Status, useAction } from "./FormParts";
 type Organization = {
   id: string;
@@ -38,6 +46,7 @@ type Members = {
     expiresAt: string;
   }>;
 };
+type OrganizationView = "Overview" | "People" | "Storage";
 const features = [
   "DASHBOARD",
   "ASSETS",
@@ -81,13 +90,17 @@ function storageLimit(value: FormDataEntryValue | null) {
   const [whole, fraction = ""] = input.split(".");
   const bytes = BigInt(whole) * bytesPerGB + BigInt(fraction.padEnd(9, "0"));
   if (bytes <= BigInt(0) || bytes > BigInt("9223372036854775807"))
-    throw new Error("Storage limit must be positive and within the supported range");
+    throw new Error(
+      "Storage limit must be positive and within the supported range",
+    );
   return bytes.toString();
 }
 
 function storageGB(bytes: string) {
   const value = BigInt(bytes);
-  const fraction = String(value % bytesPerGB).padStart(9, "0").replace(/0+$/, "");
+  const fraction = String(value % bytesPerGB)
+    .padStart(9, "0")
+    .replace(/0+$/, "");
   return String(value / bytesPerGB) + (fraction ? "." + fraction : "");
 }
 
@@ -101,14 +114,23 @@ export function Organizations({ customerUrl }: { customerUrl: string }) {
     null,
   );
   const [selected, setSelected] = useState("");
+  const [view, setView] = useState<OrganizationView>("Overview");
+  const detail = useRef<HTMLDivElement>(null);
   const [loadedMembers, setLoadedMembers] = useState<{
     organizationId: string;
-    data: Members;
+    data: Members | null;
   } | null>(null);
   const members =
     loadedMembers?.organizationId === selected ? loadedMembers.data : null;
   const [showCreate, setShowCreate] = useState(false);
-  const [invitation, setInvitation] = useState<string | null>(null);
+  const [createdInvitation, setCreatedInvitation] = useState<{
+    organizationId: string;
+    url: string;
+  } | null>(null);
+  const invitation =
+    createdInvitation?.organizationId === selected
+      ? createdInvitation.url
+      : null;
   const [search, setSearch] = useState("");
   const { run, busy, error } = useAction();
   const load = useCallback(async () => {
@@ -133,14 +155,28 @@ export function Organizations({ customerUrl }: { customerUrl: string }) {
           if (active)
             setLoadedMembers({ organizationId: selected, data: result });
         })
-        .catch((e) => {
-          if (active) toast.error(e.message);
+        .catch(() => {
+          if (active)
+            setLoadedMembers({ organizationId: selected, data: null });
         });
     return () => {
       active = false;
     };
   }, [selected, readMembers]);
   const organization = organizations?.find((row) => row.id === selected);
+  const memberCount =
+    organization?._count.memberships ?? organization?.memberships?.length ?? 0;
+  const visibleOrganizations = organizations?.filter((row) =>
+    `${row.name} ${row.slug}`
+      .toLowerCase()
+      .includes(search.trim().toLowerCase()),
+  );
+  const adminExists = members?.memberships.some(
+    (member) => member.role === "ORG_ADMIN" && member.status === "ACTIVE",
+  );
+  const adminInvitePending = members?.invitations.some(
+    (invite) => invite.role === "ORG_ADMIN" && invite.status === "PENDING",
+  );
   const reloadMembers = async () => {
     if (readMembers && selected)
       setLoadedMembers({
@@ -154,9 +190,11 @@ export function Organizations({ customerUrl }: { customerUrl: string }) {
     <div className="stack">
       <div className="page-heading">
         <div>
-          <div className="eyebrow">CLIENT OPERATIONS</div>
           <h1>Organizations</h1>
-          <p>Onboard clients and manage their access.</p>
+          <p>
+            Set up customer workspaces and manage their people, devices, and
+            storage.
+          </p>
         </div>
         <div className="row">
           <button disabled={busy} onClick={() => void run(load)}>
@@ -165,7 +203,8 @@ export function Organizations({ customerUrl }: { customerUrl: string }) {
           {create && (
             <button
               className="btn-primary"
-              disabled={busy}
+              disabled={busy || !organizations}
+              aria-expanded={showCreate}
               onClick={() => setShowCreate(!showCreate)}
             >
               <Plus size={16} />
@@ -189,12 +228,22 @@ export function Organizations({ customerUrl }: { customerUrl: string }) {
             void run(async () => {
               const deviceLimit = limit(fields.get("deviceLimit"));
               const data = Object.fromEntries(fields);
-              const created = await apiRequest<Organization>(
+              const name = String(data.name).trim();
+              if (!name) throw new Error("Enter an organization name");
+              const base = nameCode(name).slice(0, 55) || "organization";
+              let slug = base;
+              let suffix = 2;
+              while (organizations?.some((row) => row.slug === slug)) {
+                slug = `${base}-${suffix++}`;
+              }
+              const created = await apiRequest<Omit<Organization, "_count">>(
                 "/api/platform/organizations",
                 {
                   method: "POST",
                   body: JSON.stringify({
                     ...data,
+                    name,
+                    slug: data.slug || slug,
                     primaryContactEmail:
                       String(data.primaryContactEmail || "").trim() ||
                       undefined,
@@ -202,53 +251,83 @@ export function Organizations({ customerUrl }: { customerUrl: string }) {
                   }),
                 },
               );
-              await load();
+              setOrganizations((current) => [
+                { storageUsedBytes: "0", ...created, _count: { devices: 0 } },
+                ...(current ?? []).filter((row) => row.id !== created.id),
+              ]);
               setSelected(created.id);
+              setView("People");
               setShowCreate(false);
+              setSearch("");
             }, "Organization created");
           }}
         >
-          <h3>Create organization</h3>
+          <div>
+            <h2>Create organization</h2>
+            <p>
+              Start with a name. You can add contact details and limits later.
+            </p>
+          </div>
           <div className="form-grid">
             <label>
               Organization name
-              <input required name="name" />
-            </label>
-            <label>
-              Slug
               <input
                 required
-                name="slug"
-                pattern="[a-z0-9-]+"
-                placeholder="acme-signage"
+                name="name"
+                placeholder="e.g. Northwind Screens"
               />
-            </label>
-            <label>
-              Primary contact
-              <input name="primaryContactName" />
-            </label>
-            <label>
-              Contact email
-              <input name="primaryContactEmail" type="email" />
-            </label>
-            <label>
-              Device limit
-              <input
-                name="deviceLimit"
-                type="number"
-                min="1"
-                step="1"
-                placeholder="Unlimited"
-              />
-            </label>
-            <label>
-              Sales notes
-              <textarea name="salesNotes" rows={2} />
             </label>
           </div>
-          <button disabled={busy} className="btn-primary">
-            Create organization
-          </button>
+          <details className="form-options">
+            <summary className="details-summary">
+              Optional details{" "}
+              <ChevronDown size={16} className="disclosure-icon" />
+            </summary>
+            <div className="form-grid">
+              <label>
+                Contact name
+                <input name="primaryContactName" />
+              </label>
+              <label>
+                Contact email
+                <input name="primaryContactEmail" type="email" />
+              </label>
+              <label>
+                Device limit
+                <input
+                  name="deviceLimit"
+                  type="number"
+                  min="1"
+                  step="1"
+                  placeholder="Unlimited"
+                />
+              </label>
+              <label>
+                Sales notes
+                <textarea name="salesNotes" rows={2} />
+              </label>
+              <label>
+                Workspace URL name
+                <input
+                  name="slug"
+                  pattern="[a-z0-9\x2d]+"
+                  placeholder="Generated from the name"
+                />
+              </label>
+            </div>
+          </details>
+          <div className="form-footer">
+            <button disabled={busy} className="btn-primary">
+              {busy ? "Creating…" : "Create organization"}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setShowCreate(false)}
+            >
+              Cancel
+            </button>
+          </div>
         </form>
       )}
       <div className="organization-layout">
@@ -265,176 +344,250 @@ export function Organizations({ customerUrl }: { customerUrl: string }) {
             onChange={(e) => setSearch(e.target.value)}
           />
           {!organizations ? (
-            <Empty text="Loading organizations…" />
+            <Empty
+              text={
+                error
+                  ? "Use Refresh to try loading organizations again."
+                  : "Loading organizations…"
+              }
+            />
           ) : organizations.length === 0 ? (
             <Empty text="No organizations yet." />
+          ) : visibleOrganizations?.length === 0 ? (
+            <Empty text="No organizations match your search." />
           ) : (
             <div className="org-list">
-              {organizations
-                .filter((row) =>
-                  `${row.name} ${row.slug}`
-                    .toLowerCase()
-                    .includes(search.toLowerCase()),
-                )
-                .map((row) => (
-                  <button
-                    key={row.id}
-                    disabled={busy}
-                    className={`org-item ${selected === row.id ? "selected" : ""}`}
-                    onClick={() => {
-                      setSelected(row.id);
-                      setInvitation(null);
-                    }}
-                  >
-                    <span className="tile-icon">
-                      <Building2 size={19} />
-                    </span>
-                    <span>
-                      <strong>{row.name}</strong>
-                      <small>{row.slug}</small>
-                    </span>
-                    <Status>{row.status}</Status>
-                  </button>
-                ))}
+              {visibleOrganizations?.map((row) => (
+                <button
+                  key={row.id}
+                  disabled={busy}
+                  aria-pressed={selected === row.id}
+                  aria-controls="organization-detail"
+                  className={`org-item ${selected === row.id ? "selected" : ""}`}
+                  onClick={() => {
+                    setSelected(row.id);
+                    if (selected !== row.id) setView("Overview");
+                    if (window.matchMedia("(max-width: 1080px)").matches)
+                      detail.current?.scrollIntoView({ block: "start" });
+                  }}
+                >
+                  <span className="tile-icon">
+                    <Building2 size={19} />
+                  </span>
+                  <span>
+                    <strong>{row.name}</strong>
+                  </span>
+                  <Status>{row.status}</Status>
+                </button>
+              ))}
             </div>
           )}
         </section>
-        <div className="stack">
+        <div className="stack org-detail" ref={detail} id="organization-detail">
           {organization ? (
             <>
               <section className="glass-panel stack" key={organization.id}>
                 <div className="section-title">
                   <div>
                     <h2>{organization.name}</h2>
-                    <p>{organization.slug}</p>
                   </div>
                   <Status>{organization.status}</Status>
                 </div>
                 <div className="row">
                   <span className="badge">
                     <Monitor size={14} />
-                    {organization._count.devices} /{" "}
-                    {organization.deviceLimit ?? "Unlimited"} devices
+                    {organization._count.devices}{" "}
+                    {organization._count.devices === 1 ? "device" : "devices"}
+                    {organization.deviceLimit !== null &&
+                      ` · Limit ${organization.deviceLimit}`}
                   </span>
                   <span className="badge">
                     <Users size={14} />
-                    {organization._count.memberships ??
-                      organization.memberships?.length ??
-                      0}{" "}
-                    members
+                    {memberCount} {memberCount === 1 ? "member" : "members"}
                   </span>
                 </div>
-                {admin ? (
-                  <form
-                    className="stack"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const fields = new FormData(e.currentTarget);
-                      void run(async () => {
-                        await apiRequest(
-                          `/api/platform/organizations/${selected}`,
-                          {
-                            method: "PATCH",
-                            body: JSON.stringify({
-                              ...Object.fromEntries(fields),
-                              primaryContactEmail:
-                                String(
-                                  fields.get("primaryContactEmail") || "",
-                                ).trim() || null,
-                              deviceLimit: limit(fields.get("deviceLimit")),
-                            }),
-                          },
-                        );
-                        await load();
-                      }, "Organization updated");
-                    }}
-                  >
-                    <div className="form-grid">
-                      <label>
-                        Name
-                        <input
-                          name="name"
-                          required
-                          defaultValue={organization.name}
-                        />
-                      </label>
-                      <label>
-                        Primary contact
-                        <input
-                          name="primaryContactName"
-                          defaultValue={organization.primaryContactName || ""}
-                        />
-                      </label>
-                      <label>
-                        Contact email
-                        <input
-                          type="email"
-                          name="primaryContactEmail"
-                          defaultValue={organization.primaryContactEmail || ""}
-                        />
-                      </label>
-                      <label>
-                        Device limit
-                        <input
-                          type="number"
-                          min="1"
-                          step="1"
-                          name="deviceLimit"
-                          placeholder="Unlimited"
-                          defaultValue={organization.deviceLimit ?? ""}
-                        />
-                      </label>
-                      <label>
-                        Sales notes
-                        <textarea
-                          name="salesNotes"
-                          defaultValue={organization.salesNotes || ""}
-                        />
-                      </label>
-                    </div>
-                    <div className="row">
-                      <button disabled={busy}>Save organization</button>
-                      {organization.status === "DRAFT" && (
-                        <button
-                          type="button"
-                          className="btn-primary"
-                          disabled={busy}
-                          onClick={() =>
+                <div
+                  className="tab-bar"
+                  aria-label="Organization sections"
+                  role="group"
+                >
+                  {(organization.storageUsedBytes === undefined
+                    ? (["Overview", "People"] as const)
+                    : (["Overview", "People", "Storage"] as const)
+                  ).map((section) => (
+                    <button
+                      key={section}
+                      aria-pressed={section === view}
+                      onClick={() => setView(section)}
+                    >
+                      {section}
+                    </button>
+                  ))}
+                </div>
+              </section>
+              {(view === "Overview" ||
+                (view === "Storage" &&
+                  organization.storageUsedBytes === undefined)) && (
+                <>
+                  {organization.status === "DRAFT" && (
+                    <section className="glass-panel stack">
+                      <div>
+                        <h3>Set up this workspace</h3>
+                        <p style={{ marginTop: 5 }}>
+                          Invite the first administrator, then activate the
+                          workspace when it’s ready.
+                        </p>
+                      </div>
+                      <div className="row">
+                        {create && (
+                          <button onClick={() => setView("People")}>
+                            Go to invitations
+                          </button>
+                        )}
+                        {admin && (
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            disabled={busy}
+                            onClick={() =>
+                              void run(async () => {
+                                await apiRequest(
+                                  `/api/platform/organizations/${selected}/activate`,
+                                  {
+                                    method: "PATCH",
+                                    body: JSON.stringify({
+                                      activationNote:
+                                        "Activated in Orion Platform",
+                                    }),
+                                  },
+                                );
+                                await load();
+                              }, "Organization activated")
+                            }
+                          >
+                            Activate organization
+                          </button>
+                        )}
+                      </div>
+                    </section>
+                  )}
+                  <section className="glass-panel stack">
+                    <h3>Organization details</h3>
+                    <dl>
+                      <dt>Contact</dt>
+                      <dd>
+                        {organization.primaryContactName ||
+                          (organization.primaryContactEmail
+                            ? null
+                            : "No contact added")}
+                        {organization.primaryContactEmail && (
+                          <small>{organization.primaryContactEmail}</small>
+                        )}
+                      </dd>
+                      <dt>Device limit</dt>
+                      <dd>{organization.deviceLimit ?? "Unlimited"}</dd>
+                      <dt>Sales notes</dt>
+                      <dd>{organization.salesNotes || "No notes added"}</dd>
+                    </dl>
+                    {admin && (
+                      <details className="form-options" key={organization.id}>
+                        <summary className="details-summary">
+                          Edit organization details{" "}
+                          <ChevronDown size={16} className="disclosure-icon" />
+                        </summary>
+                        <form
+                          className="stack"
+                          key={JSON.stringify([
+                            organization.name,
+                            organization.primaryContactName,
+                            organization.primaryContactEmail,
+                            organization.deviceLimit,
+                            organization.salesNotes,
+                          ])}
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const fields = new FormData(e.currentTarget);
                             void run(async () => {
                               await apiRequest(
-                                `/api/platform/organizations/${selected}/activate`,
+                                `/api/platform/organizations/${selected}`,
                                 {
                                   method: "PATCH",
                                   body: JSON.stringify({
-                                    activationNote:
-                                      "Activated in Orion Platform",
+                                    ...Object.fromEntries(fields),
+                                    primaryContactEmail:
+                                      String(
+                                        fields.get("primaryContactEmail") || "",
+                                      ).trim() || null,
+                                    deviceLimit: limit(
+                                      fields.get("deviceLimit"),
+                                    ),
                                   }),
                                 },
                               );
                               await load();
-                            }, "Organization activated")
-                          }
+                            }, "Organization updated");
+                          }}
                         >
-                          Activate organization
-                        </button>
-                      )}
-                    </div>
-                  </form>
-                ) : (
-                  <dl>
-                    <dt>Contact</dt>
-                    <dd>
-                      {organization.primaryContactName || "—"}
-                      <small>{organization.primaryContactEmail}</small>
-                    </dd>
-                    <dt>Sales notes</dt>
-                    <dd>{organization.salesNotes || "—"}</dd>
-                  </dl>
-                )}
-              </section>
-              {create && (
+                          <div className="form-grid">
+                            <label>
+                              Name
+                              <input
+                                name="name"
+                                required
+                                defaultValue={organization.name}
+                              />
+                            </label>
+                            <label>
+                              Primary contact
+                              <input
+                                name="primaryContactName"
+                                defaultValue={
+                                  organization.primaryContactName || ""
+                                }
+                              />
+                            </label>
+                            <label>
+                              Contact email
+                              <input
+                                type="email"
+                                name="primaryContactEmail"
+                                defaultValue={
+                                  organization.primaryContactEmail || ""
+                                }
+                              />
+                            </label>
+                            <label>
+                              Device limit
+                              <input
+                                type="number"
+                                min="1"
+                                step="1"
+                                name="deviceLimit"
+                                placeholder="Unlimited"
+                                defaultValue={organization.deviceLimit ?? ""}
+                              />
+                            </label>
+                            <label>
+                              Sales notes
+                              <textarea
+                                name="salesNotes"
+                                defaultValue={organization.salesNotes || ""}
+                              />
+                            </label>
+                          </div>
+                          <div className="row">
+                            <button disabled={busy}>Save organization</button>
+                          </div>
+                        </form>
+                      </details>
+                    )}
+                  </section>
+                </>
+              )}
+              {view === "People" && create && (
                 <form
                   className="glass-panel stack"
+                  key={`invitation-${selected}`}
                   onSubmit={(e) => {
                     e.preventDefault();
                     const fields = Object.fromEntries(
@@ -445,31 +598,44 @@ export function Organizations({ customerUrl }: { customerUrl: string }) {
                         `/api/platform/organizations/${selected}/first-admin-invitations`,
                         { method: "POST", body: JSON.stringify(fields) },
                       );
-                      setInvitation(
-                        `${customerUrl}/accept-invitation?token=${encodeURIComponent(result.token)}`,
-                      );
+                      setCreatedInvitation({
+                        organizationId: selected,
+                        url: `${customerUrl}/accept-invitation?token=${encodeURIComponent(result.token)}`,
+                      });
                       await reloadMembers();
                     }, "First administrator invited");
                   }}
                 >
-                  <h3>Invite first organization admin</h3>
-                  <p>
-                    Available when the organization has no active administrator
-                    or pending first-admin invitation.
-                  </p>
-                  <div className="form-grid">
-                    <label>
-                      Full name
-                      <input name="fullName" required />
-                    </label>
-                    <label>
-                      Email
-                      <input name="email" type="email" required />
-                    </label>
+                  <div>
+                    <h3>First administrator</h3>
+                    <p>
+                      {adminExists
+                        ? "This organization already has an administrator."
+                        : adminInvitePending || invitation
+                          ? "The invitation is waiting for the administrator to accept it."
+                          : "Create a link to share with the person who will manage this workspace."}
+                    </p>
                   </div>
-                  <button disabled={busy}>Create first-admin invitation</button>
+                  {!adminExists && !adminInvitePending && !invitation && (
+                    <>
+                      <div className="form-grid">
+                        <label>
+                          Full name
+                          <input name="fullName" required />
+                        </label>
+                        <label>
+                          Email
+                          <input name="email" type="email" required />
+                        </label>
+                      </div>
+                      <button className="btn-primary" disabled={busy}>
+                        Create invitation link
+                      </button>
+                    </>
+                  )}
                   {invitation && (
                     <div className="notice">
+                      <strong>Share this link with the administrator</strong>
                       <code className="break-word">{invitation}</code>
                       <button
                         type="button"
@@ -477,6 +643,11 @@ export function Organizations({ customerUrl }: { customerUrl: string }) {
                           void navigator.clipboard
                             .writeText(invitation)
                             .then(() => toast.success("Invitation link copied"))
+                            .catch(() =>
+                              toast.error(
+                                "Copy the link manually from the text above.",
+                              ),
+                            )
                         }
                       >
                         <Copy size={14} />
@@ -486,7 +657,7 @@ export function Organizations({ customerUrl }: { customerUrl: string }) {
                   )}
                 </form>
               )}
-              {readMembers && (
+              {view === "People" && readMembers && (
                 <section className="glass-panel stack">
                   <div className="section-title">
                     <h3>Organization members</h3>
@@ -545,7 +716,7 @@ export function Organizations({ customerUrl }: { customerUrl: string }) {
                               <span>
                                 {invite.email}
                                 <small>
-                                  {invite.role} · Expires{" "}
+                                  {displayLabel(invite.role)} · Expires{" "}
                                   {new Date(
                                     invite.expiresAt,
                                   ).toLocaleDateString()}
@@ -558,7 +729,13 @@ export function Organizations({ customerUrl }: { customerUrl: string }) {
                       )}
                     </>
                   ) : (
-                    <Empty text="Loading members…" />
+                    <Empty
+                      text={
+                        loadedMembers?.organizationId === selected
+                          ? "Members couldn’t be loaded. Select Refresh members to try again."
+                          : "Loading members…"
+                      }
+                    />
                   )}
                   {admin && organization.status === "ACTIVE" && (
                     <form
@@ -606,64 +783,77 @@ export function Organizations({ customerUrl }: { customerUrl: string }) {
                         </label>
                       </div>
                       <p>
-                        New users start with dashboard access only. Configure
-                        their permissions below after creation.
+                        New users start with dashboard access only. You can
+                        update their permissions in the member list.
                       </p>
                       <button disabled={busy}>Create organization user</button>
                     </form>
                   )}
                 </section>
               )}
-              {organization.storageUsedBytes !== undefined && (
-                <section className="glass-panel stack" key={organization.id + "-storage"}>
-                  <div className="section-title">
-                    <div>
-                      <h2>Media storage</h2>
-                      <p>
-                        {storageGB(organization.storageUsedBytes)} GB used
-                        {organization.storageLimitBytes
-                          ? " of " + storageGB(organization.storageLimitBytes) + " GB"
-                          : " · Unlimited"}
-                      </p>
+              {view === "Storage" &&
+                organization.storageUsedBytes !== undefined && (
+                  <section
+                    className="glass-panel stack"
+                    key={organization.id + "-storage"}
+                  >
+                    <div className="section-title">
+                      <div>
+                        <h2>Media storage</h2>
+                        <p>
+                          {storageGB(organization.storageUsedBytes)} GB used
+                          {organization.storageLimitBytes
+                            ? " of " +
+                              storageGB(organization.storageLimitBytes) +
+                              " GB"
+                            : " · Unlimited"}
+                        </p>
+                      </div>
                     </div>
-                  </div>
-                  {admin && (
-                    <form
-                      className="stack"
-                      key={organization.storageLimitBytes ?? "unlimited"}
-                      onSubmit={(event) => {
-                        event.preventDefault();
-                        const fields = new FormData(event.currentTarget);
-                        void run(async () => {
-                          const storageLimitBytes = storageLimit(fields.get("storageLimit"));
-                          await apiRequest(`/api/platform/organizations/${organization.id}`, {
-                            method: "PATCH",
-                            body: JSON.stringify({ storageLimitBytes }),
-                          });
-                          await load();
-                        }, "Storage limit updated");
-                      }}
-                    >
-                      <div className="form-grid">
-                        <label>
-                          Storage limit (GB)
-                          <input
-                            name="storageLimit"
-                            inputMode="decimal"
-                            placeholder="Unlimited"
-                            defaultValue={organization.storageLimitBytes
-                              ? storageGB(organization.storageLimitBytes)
-                              : ""}
-                          />
-                        </label>
-                      </div>
-                      <div className="row">
-                        <button disabled={busy}>Save storage limit</button>
-                      </div>
-                    </form>
-                  )}
-                </section>
-              )}
+                    {admin && (
+                      <form
+                        className="stack"
+                        key={organization.storageLimitBytes ?? "unlimited"}
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          const fields = new FormData(event.currentTarget);
+                          void run(async () => {
+                            const storageLimitBytes = storageLimit(
+                              fields.get("storageLimit"),
+                            );
+                            await apiRequest(
+                              `/api/platform/organizations/${organization.id}`,
+                              {
+                                method: "PATCH",
+                                body: JSON.stringify({ storageLimitBytes }),
+                              },
+                            );
+                            await load();
+                          }, "Storage limit updated");
+                        }}
+                      >
+                        <div className="form-grid">
+                          <label>
+                            Storage limit (GB)
+                            <input
+                              name="storageLimit"
+                              inputMode="decimal"
+                              placeholder="Unlimited"
+                              defaultValue={
+                                organization.storageLimitBytes
+                                  ? storageGB(organization.storageLimitBytes)
+                                  : ""
+                              }
+                            />
+                          </label>
+                        </div>
+                        <div className="row">
+                          <button disabled={busy}>Save storage limit</button>
+                        </div>
+                      </form>
+                    )}
+                  </section>
+                )}
             </>
           ) : (
             <section className="glass-panel">
@@ -695,15 +885,18 @@ function MemberEditor({
         <span>
           <strong>{member.user.fullName}</strong>
           <small>
-            {member.user.email} · {member.role.replaceAll("_", " ")}
+            {member.user.email} · {displayLabel(member.role)}
           </small>
         </span>
-        <Status>{member.status}</Status>
+        <span className="row">
+          <Status>{member.status}</Status>
+          <ChevronDown size={16} className="disclosure-icon" />
+        </span>
       </summary>
       <div className="form-grid">
         {features.map((feature) => (
           <label key={feature}>
-            {feature.replaceAll("_", " ")}
+            {displayLabel(feature)}
             <select
               aria-label={`${member.user.email} ${feature} access`}
               disabled={!editable || busy}
@@ -722,7 +915,9 @@ function MemberEditor({
                 Role default
               </option>
               {levels[feature].map((level) => (
-                <option key={level}>{level}</option>
+                <option key={level} value={level}>
+                  {level === "NONE" ? "No access" : displayLabel(level)}
+                </option>
               ))}
             </select>
           </label>

@@ -1,6 +1,7 @@
 "use client";
 import { useAuth } from "@/components/AuthProvider";
 import { useTheme } from "@/components/ThemeProvider";
+import { roleLabels } from "@/lib/roles";
 export default function Settings() {
   const { user } = useAuth();
   const { theme, setTheme } = useTheme();
@@ -20,11 +21,11 @@ export default function Settings() {
           <dt>Email</dt>
           <dd>{user?.email}</dd>
           <dt>Platform role</dt>
-          <dd>{user?.platformRole.replaceAll("_", " ")}</dd>
+          <dd>{user && roleLabels[user.platformRole]}</dd>
         </dl>
         <p>Contact a super administrator to change account details.</p>
       </section>
-      <section className="glass-panel">
+      <section className="glass-panel stack">
         <h3>Appearance</h3>
         <div className="row">
           <button

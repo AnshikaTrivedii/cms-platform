@@ -1,19 +1,18 @@
+import Link from "next/link";
+
 export default function Page() {
   return (
     <div className="stack">
-      <div className="page-heading">
-        <div>
-          <h1>Support</h1>
-          <p>Internal operations</p>
-        </div>
-      </div>
-      <section className="glass-panel">
+      <h1>Support</h1>
+      <section className="glass-panel stack">
         <span className="badge">NOT YET AVAILABLE</span>
-        <h2>Support</h2>
         <p>
-          Support tooling is planned. Contact your operations lead for current
-          support cases.
+          Support case management is planned. Contact your operations lead for
+          help with an open case.
         </p>
+        <Link className="btn-outline" href="/platform/devices">
+          Check device status
+        </Link>
       </section>
     </div>
   );

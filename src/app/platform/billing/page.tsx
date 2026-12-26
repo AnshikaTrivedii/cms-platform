@@ -1,6 +1,8 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
+import { ChevronDown } from "lucide-react";
 import { apiRequest } from "@/lib/api";
+import { displayLabel, nameCode } from "@/lib/display";
 import { isAdmin } from "@/lib/roles";
 import { useAuth } from "@/components/AuthProvider";
 import { Empty, Status, useAction } from "@/components/FormParts";
@@ -77,18 +79,50 @@ const tabs = [
   "Events",
   "Audit",
 ] as const;
+const tabLabels = { Events: "Payment events", Audit: "Change history" };
+const intervalLabels: Record<string, string> = {
+  MONTH: "Monthly",
+  YEAR: "Yearly",
+  MANUAL: "Manual",
+};
+const subscriptionStatuses = [
+  "INCOMPLETE",
+  "TRIALING",
+  "ACTIVE",
+  "PAST_DUE",
+  "UNPAID",
+  "CANCELED",
+];
+function currencyFormatter(currency: string) {
+  return new Intl.NumberFormat(undefined, { style: "currency", currency });
+}
 function money(amount: number, currency: string) {
   try {
-    const formatter = new Intl.NumberFormat(undefined, {
-      style: "currency",
-      currency,
-    });
+    const formatter = currencyFormatter(currency);
     return formatter.format(
       amount / 10 ** (formatter.resolvedOptions().maximumFractionDigits ?? 2),
     );
   } catch {
     return `${amount} ${currency} minor units`;
   }
+}
+function priceInMinorUnits(raw: FormDataEntryValue | null, currency: string) {
+  const digits =
+    currencyFormatter(currency).resolvedOptions().maximumFractionDigits ?? 2;
+  const match = /^(\d+)(?:[.,](\d+))?$/.exec(String(raw ?? "").trim());
+  if (!match || (match[2]?.length ?? 0) > digits) {
+    throw new Error(
+      digits === 0
+        ? `Enter a whole-number price for ${currency}`
+        : `Enter a price with up to ${digits} decimal places for ${currency}`,
+    );
+  }
+  const amount =
+    Number(match[1]) * 10 ** digits +
+    Number((match[2] ?? "").padEnd(digits, "0"));
+  if (!Number.isSafeInteger(amount) || amount > 2_147_483_647)
+    throw new Error("The reference price is above the supported limit");
+  return amount;
 }
 function nullableLimit(raw: FormDataEntryValue | null) {
   const value = String(raw || "").trim();
@@ -136,13 +170,26 @@ export default function Billing() {
   useEffect(() => {
     void run(load); // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [load]);
+  const eligibleOrganizations =
+    data?.organizations.filter(
+      (org) =>
+        !data.subscriptions.some(
+          (sub) => sub.current && sub.organization.id === org.id,
+        ),
+    ) ?? [];
+  const subscriptionBlocker = !data?.plans.length
+    ? "Create a plan before assigning a subscription."
+    : eligibleOrganizations.length === 0
+      ? "Every organization already has a current subscription, or there are no organizations yet."
+      : null;
   return (
     <div className="stack">
       <div className="page-heading">
         <div>
-          <div className="eyebrow">ACCOUNT OPERATIONS</div>
           <h1>Billing</h1>
-          <p>Plans, subscriptions, and payment visibility.</p>
+          <p>
+            Manage plans and subscriptions, and review customer billing records.
+          </p>
         </div>
         <div className="row">
           <button disabled={busy} onClick={() => void run(load)}>
@@ -151,14 +198,16 @@ export default function Billing() {
           {admin && (
             <>
               <button
-                disabled={busy}
+                disabled={busy || !data}
+                aria-expanded={form === "plan"}
                 onClick={() => setForm(form === "plan" ? null : "plan")}
               >
                 New plan
               </button>
               <button
                 className="btn-primary"
-                disabled={busy}
+                disabled={busy || !data}
+                aria-expanded={form === "subscription"}
                 onClick={() =>
                   setForm(form === "subscription" ? null : "subscription")
                 }
@@ -170,12 +219,10 @@ export default function Billing() {
         </div>
       </div>
       <div className="notice">
-        <strong>Live collections are not connected</strong>
+        <strong>Automatic payments are off</strong>
         <p>
-          Manual subscriptions and entitlements are available. Provider
-          payments, invoices, and reconciliation require a configured
-          integration. Changing billing state does not suspend customer
-          accounts.
+          You can record subscriptions and set device limits. Payment collection
+          is disabled.
         </p>
       </div>
       {error && (
@@ -191,11 +238,11 @@ export default function Billing() {
           </strong>
         </section>
         <section className="glass-panel">
-          <small>Plan versions</small>
+          <small>Available plan versions</small>
           <strong>{data?.plans.length ?? "—"}</strong>
         </section>
         <section className="glass-panel">
-          <small>Failed provider events</small>
+          <small>Failed payment events</small>
           <strong>
             {data?.events.filter((e) => e.status === "FAILED").length ?? "—"}
           </strong>
@@ -208,81 +255,89 @@ export default function Billing() {
             e.preventDefault();
             const fields = new FormData(e.currentTarget);
             void run(async () => {
+              const name = String(fields.get("name")).trim();
+              if (!name) throw new Error("Enter a plan name");
+              const code = String(
+                fields.get("code") || nameCode(name).slice(0, 60),
+              );
+              if (!code)
+                throw new Error("Enter a plan code under Advanced options");
+              const latestVersion = (data?.plans ?? [])
+                .filter((plan) => plan.code === code)
+                .reduce((latest, plan) => Math.max(latest, plan.version), 0);
+              const currency = String(fields.get("currency"))
+                .trim()
+                .toUpperCase();
               await apiRequest("/api/platform/billing/plans", {
                 method: "POST",
                 body: JSON.stringify({
-                  ...Object.fromEntries(fields),
-                  version: Number(fields.get("version")),
-                  amountMinor: Number(fields.get("amountMinor")),
+                  name,
+                  code,
+                  version: Number(fields.get("version") || latestVersion + 1),
+                  currency,
+                  interval: fields.get("interval"),
+                  amountMinor: priceInMinorUnits(
+                    fields.get("amount"),
+                    currency,
+                  ),
                   deviceLimit: nullableLimit(fields.get("deviceLimit")),
                 }),
               });
               setForm((current) => (current === "plan" ? null : current));
+              setTab("Plans");
               await load();
             }, "Plan version created");
           }}
         >
-          <h3>Create plan version</h3>
-          <p>
-            Plan versions are immutable. Prices are reference amounts; this
-            action does not charge a customer.
-          </p>
+          <div>
+            <h2>Create a plan</h2>
+            <p>Set the device limit and record a reference price.</p>
+          </div>
           <div className="form-grid">
             <label>
               Plan name
-              <input name="name" required />
+              <input name="name" required maxLength={160} />
             </label>
             <label>
-              Code
-              <input
-                name="code"
-                required
-                pattern="[a-z0-9-]+"
-                placeholder="business"
-              />
-            </label>
-            <label>
-              Version
-              <input
-                name="version"
-                type="number"
-                required
-                min="1"
-                step="1"
-                defaultValue="1"
-              />
-            </label>
-            <label>
-              Currency (ISO code)
+              Currency
               <input
                 name="currency"
-                pattern="[A-Z]{3}"
+                pattern="[A-Za-z]{3}"
                 required
                 maxLength={3}
-                placeholder="Three-letter code"
+                list="billing-currencies"
+                autoCapitalize="characters"
+                placeholder="e.g. INR"
               />
             </label>
+            <datalist id="billing-currencies">
+              <option value="INR">Indian rupee</option>
+              <option value="USD">US dollar</option>
+              <option value="EUR">Euro</option>
+              <option value="GBP">British pound</option>
+            </datalist>
             <label>
-              Reference price (minor units)
+              Reference price
               <input
-                type="number"
-                name="amountMinor"
+                name="amount"
+                inputMode="decimal"
                 required
-                min="0"
-                step="1"
-                placeholder="Amount in minor units"
+                maxLength={18}
+                placeholder="e.g. 49.99"
               />
             </label>
             <label>
-              Interval
+              Billing frequency
               <select name="interval">
-                <option>MONTH</option>
-                <option>YEAR</option>
-                <option>MANUAL</option>
+                {Object.entries(intervalLabels).map(([value, label]) => (
+                  <option key={value} value={value}>
+                    {label}
+                  </option>
+                ))}
               </select>
             </label>
             <label>
-              Device allowance
+              Device limit
               <input
                 name="deviceLimit"
                 type="number"
@@ -292,96 +347,158 @@ export default function Billing() {
               />
             </label>
           </div>
-          <button className="btn-primary" disabled={busy}>
-            Create plan version
-          </button>
+          <details className="form-options">
+            <summary className="details-summary">
+              Advanced options{" "}
+              <ChevronDown size={16} className="disclosure-icon" />
+            </summary>
+            <div className="form-grid">
+              <label>
+                Plan code
+                <input
+                  name="code"
+                  pattern="[a-z0-9\x2d]+"
+                  maxLength={60}
+                  placeholder="Generated from the plan name"
+                />
+              </label>
+              <label>
+                Version
+                <input
+                  name="version"
+                  type="number"
+                  min="1"
+                  max="2147483647"
+                  step="1"
+                  placeholder="Next available version"
+                />
+              </label>
+            </div>
+          </details>
+          <div className="form-footer">
+            <button className="btn-primary" disabled={busy}>
+              {busy ? "Saving…" : "Create plan"}
+            </button>
+            <button type="button" disabled={busy} onClick={() => setForm(null)}>
+              Cancel
+            </button>
+          </div>
         </form>
       )}
-      {admin && form === "subscription" && data && (
-        <form
-          className="glass-panel stack"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const fields = Object.fromEntries(new FormData(e.currentTarget));
-            void run(async () => {
-              await apiRequest("/api/platform/billing/subscriptions", {
-                method: "POST",
-                body: JSON.stringify(fields),
-              });
-              setForm((current) =>
-                current === "subscription" ? null : current,
-              );
-              await load();
-            }, "Subscription assigned");
-          }}
-        >
-          <h3>Assign manual subscription</h3>
-          <p>
-            The plan allowance replaces the organization’s current device limit.
-            Existing devices and activation state are preserved.
-          </p>
-          <div className="form-grid">
-            <label>
-              Organization
-              <select name="organizationId" required defaultValue="">
-                <option value="" disabled>
-                  Select organization
-                </option>
-                {data.organizations
-                  .filter(
-                    (org) =>
-                      !data.subscriptions.some(
-                        (sub) => sub.current && sub.organization.id === org.id,
-                      ),
-                  )
-                  .map((org) => (
+      {admin &&
+        form === "subscription" &&
+        data &&
+        (subscriptionBlocker ? (
+          <section className="glass-panel stack">
+            <h2>Assign subscription</h2>
+            <p>{subscriptionBlocker}</p>
+            <div className="form-footer">
+              {!data.plans.length && (
+                <button className="btn-primary" onClick={() => setForm("plan")}>
+                  Create a plan
+                </button>
+              )}
+              <button onClick={() => setForm(null)}>Close</button>
+            </div>
+          </section>
+        ) : (
+          <form
+            className="glass-panel stack"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const fields = Object.fromEntries(new FormData(e.currentTarget));
+              void run(async () => {
+                await apiRequest("/api/platform/billing/subscriptions", {
+                  method: "POST",
+                  body: JSON.stringify(fields),
+                });
+                setForm((current) =>
+                  current === "subscription" ? null : current,
+                );
+                setTab("Subscriptions");
+                await load();
+              }, "Subscription assigned");
+            }}
+          >
+            <div>
+              <h2>Assign subscription</h2>
+              <p>The selected plan sets the organization’s device limit.</p>
+            </div>
+            <div className="form-grid">
+              <label>
+                Organization
+                <select name="organizationId" required defaultValue="">
+                  <option value="" disabled>
+                    Select organization
+                  </option>
+                  {eligibleOrganizations.map((org) => (
                     <option key={org.id} value={org.id}>
                       {org.name}
                     </option>
                   ))}
-              </select>
-            </label>
-            <label>
-              Plan version
-              <select name="planId" required defaultValue="">
-                <option value="" disabled>
-                  Select plan
-                </option>
-                {data.plans.map((plan) => (
-                  <option key={plan.id} value={plan.id}>
-                    {plan.name} v{plan.version} ·{" "}
-                    {plan.deviceLimit ?? "Unlimited"} devices
+                </select>
+              </label>
+              <label>
+                Plan
+                <select name="planId" required defaultValue="">
+                  <option value="" disabled>
+                    Select plan
                   </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              Initial state
-              <select name="status">
-                <option>ACTIVE</option>
-                <option>TRIALING</option>
-              </select>
-            </label>
-            <label>
-              Audit reason
-              <input name="reason" required maxLength={500} />
-            </label>
-          </div>
-          <button className="btn-primary" disabled={busy}>
-            Assign subscription
-          </button>
-        </form>
-      )}
-      <div className="tab-bar">
+                  {data.plans.map((plan) => (
+                    <option key={plan.id} value={plan.id}>
+                      {plan.name} v{plan.version} ·{" "}
+                      {plan.deviceLimit ?? "Unlimited"} devices
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Starting status
+                <select name="status">
+                  <option value="ACTIVE">Active</option>
+                  <option value="TRIALING">Trial</option>
+                </select>
+              </label>
+              <label>
+                Reason for this change
+                <input
+                  name="reason"
+                  required
+                  maxLength={500}
+                  placeholder="e.g. Customer onboarding"
+                />
+              </label>
+            </div>
+            <div className="form-footer">
+              <button className="btn-primary" disabled={busy}>
+                {busy ? "Assigning…" : "Assign subscription"}
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setForm(null)}
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        ))}
+      <div className="tab-bar" role="group" aria-label="Billing sections">
         {tabs.map((t) => (
           <button aria-pressed={tab === t} key={t} onClick={() => setTab(t)}>
-            {t}
+            {t in tabLabels ? tabLabels[t as keyof typeof tabLabels] : t}
           </button>
         ))}
       </div>
       {!data ? (
         <section className="glass-panel">
-          <Empty text="Loading billing records…" />
+          <Empty
+            text={
+              error
+                ? "Use Refresh to try loading billing records again."
+                : "Loading billing records…"
+            }
+          />
         </section>
       ) : (
         <>
@@ -402,120 +519,128 @@ export default function Billing() {
                       <h3>{sub.organization.name}</h3>
                       <p>
                         {sub.plan.name} v{sub.plan.version} ·{" "}
-                        {money(sub.plan.amountMinor, sub.plan.currency)} /{" "}
-                        {sub.plan.interval.toLowerCase()}
+                        {money(sub.plan.amountMinor, sub.plan.currency)} ·{" "}
+                        {intervalLabels[sub.plan.interval] ??
+                          displayLabel(sub.plan.interval)}
                       </p>
                     </div>
                     <div className="row">
-                      <span className="badge">{sub.mode}</span>
+                      <span className="badge">{displayLabel(sub.mode)}</span>
                       <Status>{sub.status}</Status>
-                      {!sub.current && <span className="badge">HISTORY</span>}
+                      {!sub.current && <span className="badge">History</span>}
                     </div>
                   </div>
                   <div className="row">
                     <span>{sub.deviceLimit ?? "Unlimited"} devices</span>
-                    <span className="muted">
-                      {sub.currentPeriodEnd
-                        ? `Period ends ${new Date(sub.currentPeriodEnd).toLocaleDateString()}`
-                        : "No provider billing period"}
-                    </span>
+                    {sub.currentPeriodEnd && (
+                      <span className="muted">
+                        Period ends{" "}
+                        {new Date(sub.currentPeriodEnd).toLocaleDateString()}
+                      </span>
+                    )}
                     {sub.cancelAtPeriodEnd && (
-                      <span className="badge">CANCEL AT PERIOD END</span>
+                      <span className="badge">Ends after this period</span>
                     )}
                   </div>
                   {admin && sub.current && (
-                    <form
-                      className="stack sub-actions"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        const fields = new FormData(e.currentTarget);
-                        void run(async () => {
-                          const payload: Record<string, unknown> = {
-                            reason: fields.get("reason"),
-                            deviceLimit: nullableLimit(
-                              fields.get("deviceLimit"),
-                            ),
-                          };
-                          if (sub.mode === "MANUAL") {
-                            payload.status = fields.get("status");
-                            payload.cancelAtPeriodEnd =
-                              fields.get("cancelAtPeriodEnd") === "on";
-                          }
-                          await apiRequest(
-                            `/api/platform/billing/subscriptions/${sub.id}`,
-                            { method: "PATCH", body: JSON.stringify(payload) },
-                          );
-                          await load();
-                        }, "Subscription updated");
-                      }}
-                    >
-                      <div className="form-grid">
-                        {sub.mode === "MANUAL" && (
+                    <details className="sub-actions">
+                      <summary className="details-summary">
+                        Edit subscription{" "}
+                        <ChevronDown size={16} className="disclosure-icon" />
+                      </summary>
+                      <form
+                        className="stack"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const fields = new FormData(e.currentTarget);
+                          void run(async () => {
+                            const payload: Record<string, unknown> = {
+                              reason: fields.get("reason"),
+                              deviceLimit: nullableLimit(
+                                fields.get("deviceLimit"),
+                              ),
+                            };
+                            if (sub.mode === "MANUAL") {
+                              payload.status = fields.get("status");
+                              payload.cancelAtPeriodEnd =
+                                fields.get("cancelAtPeriodEnd") === "on";
+                            }
+                            await apiRequest(
+                              `/api/platform/billing/subscriptions/${sub.id}`,
+                              {
+                                method: "PATCH",
+                                body: JSON.stringify(payload),
+                              },
+                            );
+                            await load();
+                          }, "Subscription updated");
+                        }}
+                      >
+                        <div className="form-grid">
+                          {sub.mode === "MANUAL" && (
+                            <label>
+                              Status
+                              <select name="status" defaultValue={sub.status}>
+                                {subscriptionStatuses.map((state) => (
+                                  <option key={state} value={state}>
+                                    {state === "TRIALING"
+                                      ? "Trial"
+                                      : displayLabel(state)}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          )}
                           <label>
-                            State
-                            <select name="status" defaultValue={sub.status}>
-                              {[
-                                "INCOMPLETE",
-                                "TRIALING",
-                                "ACTIVE",
-                                "PAST_DUE",
-                                "UNPAID",
-                                "CANCELED",
-                              ].map((state) => (
-                                <option key={state}>{state}</option>
-                              ))}
-                            </select>
+                            Device limit
+                            <input
+                              name="deviceLimit"
+                              type="number"
+                              min="1"
+                              step="1"
+                              defaultValue={sub.deviceLimit ?? ""}
+                              placeholder="Unlimited"
+                            />
+                          </label>
+                          <label>
+                            Reason for this change
+                            <input name="reason" required maxLength={500} />
+                          </label>
+                        </div>
+                        {sub.mode === "MANUAL" && (
+                          <label className="row">
+                            <input
+                              type="checkbox"
+                              name="cancelAtPeriodEnd"
+                              defaultChecked={sub.cancelAtPeriodEnd}
+                              style={{ width: "auto" }}
+                            />
+                            Cancel at period end (record only for manual
+                            subscriptions)
                           </label>
                         )}
-                        <label>
-                          Device allowance override
-                          <input
-                            name="deviceLimit"
-                            type="number"
-                            min="1"
-                            step="1"
-                            defaultValue={sub.deviceLimit ?? ""}
-                            placeholder="Unlimited"
-                          />
-                        </label>
-                        <label>
-                          Audit reason
-                          <input name="reason" required maxLength={500} />
-                        </label>
-                      </div>
-                      {sub.mode === "MANUAL" && (
-                        <label className="row">
-                          <input
-                            type="checkbox"
-                            name="cancelAtPeriodEnd"
-                            defaultChecked={sub.cancelAtPeriodEnd}
-                            style={{ width: "auto" }}
-                          />
-                          Cancel at period end (record only for manual
-                          subscriptions)
-                        </label>
-                      )}
-                      <div className="row">
-                        <button disabled={busy}>Save subscription</button>
-                        {sub.mode === "TEST" && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void run(async () => {
-                                await apiRequest(
-                                  `/api/platform/billing/subscriptions/${sub.id}/reconcile`,
-                                  { method: "POST" },
-                                );
-                                await load();
-                              }, "Provider state reconciled")
-                            }
-                          >
-                            Reconcile provider
-                          </button>
-                        )}
-                      </div>
-                    </form>
+                        <div className="row">
+                          <button disabled={busy}>Save subscription</button>
+                          {sub.mode === "TEST" && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                void run(async () => {
+                                  await apiRequest(
+                                    `/api/platform/billing/subscriptions/${sub.id}/reconcile`,
+                                    { method: "POST" },
+                                  );
+                                  await load();
+                                }, "Subscription synced")
+                              }
+                            >
+                              Sync with payment provider
+                            </button>
+                          )}
+                        </div>
+                      </form>
+                    </details>
                   )}
                 </section>
               ))}
@@ -523,7 +648,7 @@ export default function Billing() {
           )}
           {tab === "Plans" && (
             <section className="glass-panel">
-              <h3>Immutable plan versions</h3>
+              <h3 className="section-title">Plan versions</h3>
               {data.plans.length === 0 ? (
                 <Empty text="No plans configured." />
               ) : (
@@ -546,8 +671,9 @@ export default function Billing() {
                             </small>
                           </td>
                           <td>
-                            {money(plan.amountMinor, plan.currency)} /{" "}
-                            {plan.interval.toLowerCase()}
+                            {money(plan.amountMinor, plan.currency)} ·{" "}
+                            {intervalLabels[plan.interval] ??
+                              displayLabel(plan.interval)}
                           </td>
                           <td>{plan.deviceLimit ?? "Unlimited"}</td>
                         </tr>
@@ -560,7 +686,7 @@ export default function Billing() {
           )}
           {tab === "Invoices" && (
             <section className="glass-panel">
-              <h3>Provider invoices</h3>
+              <h3 className="section-title">Invoices</h3>
               {data.invoices.length === 0 ? (
                 <Empty text="No provider invoices received. Tax invoice issuance is not configured." />
               ) : (
@@ -595,7 +721,7 @@ export default function Billing() {
           )}
           {tab === "Payments" && (
             <section className="glass-panel">
-              <h3>Provider payments</h3>
+              <h3 className="section-title">Payments</h3>
               {data.payments.length === 0 ? (
                 <Empty text="No payment records received." />
               ) : (
@@ -628,7 +754,7 @@ export default function Billing() {
           )}
           {tab === "Events" && (
             <section className="glass-panel">
-              <h3>Latest webhook deliveries</h3>
+              <h3 className="section-title">Payment events</h3>
               {data.events.length === 0 ? (
                 <Empty text="No verified provider events received." />
               ) : (
@@ -666,7 +792,7 @@ export default function Billing() {
           )}
           {tab === "Audit" && (
             <section className="glass-panel">
-              <h3>Latest billing audit events</h3>
+              <h3 className="section-title">Billing change history</h3>
               {data.audit.length === 0 ? (
                 <Empty text="No billing changes recorded." />
               ) : (

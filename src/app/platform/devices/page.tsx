@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Monitor, RefreshCw, Search } from "lucide-react";
 import { apiRequest } from "@/lib/api";
+import { displayLabel } from "@/lib/display";
 import { Status, Empty } from "@/components/FormParts";
 
 type DeviceStatus = "online" | "offline" | "warning" | "unpaired";
@@ -60,6 +61,7 @@ export default function DevicesPage() {
   const [page, setPage] = useState(1);
   const [refresh, setRefresh] = useState(0);
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [showDetails, setShowDetails] = useState(false);
   const [result, setResult] = useState<Result | null>(null);
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const inFlight = useRef(false);
@@ -125,9 +127,8 @@ export default function DevicesPage() {
     <div className="stack">
       <div className="page-heading">
         <div>
-          <div className="eyebrow">FLEET OPERATIONS</div>
           <h1>Devices</h1>
-          <p>Monitor every organization’s devices in one place.</p>
+          <p>Check which screens are connected and what they’re playing.</p>
         </div>
         <button
           disabled={pending}
@@ -150,17 +151,22 @@ export default function DevicesPage() {
             ["unpaired", "Unpaired"],
           ] as const
         ).map(([field, label]) => (
-          <div className="glass-panel" key={field}>
+          <button
+            className="glass-panel device-total-button"
+            key={field}
+            aria-pressed={status === (field === "total" ? "all" : field)}
+            onClick={() => {
+              setStatus(field === "total" ? "all" : field);
+              setPage(1);
+            }}
+          >
             <small>{label}</small>
             <strong>{totals?.[field] ?? "—"}</strong>
-          </div>
+          </button>
         ))}
       </section>
       <div className="row between">
-        <small>
-          Fleet totals include every organization and unassigned devices.
-          Presence uses the existing three-minute heartbeat window.
-        </small>
+        <small>Totals include all organizations and unassigned devices.</small>
         <label className="row">
           <input
             type="checkbox"
@@ -223,7 +229,7 @@ export default function DevicesPage() {
               maxLength={100}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
-              placeholder="Device, organization, location, IP, version…"
+              placeholder="Name, organization, or location"
             />
           </label>
           <button type="submit">
@@ -261,12 +267,32 @@ export default function DevicesPage() {
                 ? "Loading devices…"
                 : "Device readings unavailable"}
           </span>
-          <small>{data && `Last updated ${timestamp(data.updatedAt)}`}</small>
+          <div className="row">
+            <small>{data && `Updated ${timestamp(data.updatedAt)}`}</small>
+            {data && data.items.length > 0 && (
+              <button
+                aria-expanded={showDetails}
+                onClick={() => setShowDetails(!showDetails)}
+              >
+                {showDetails
+                  ? "Hide technical details"
+                  : "Show technical details"}
+              </button>
+            )}
+          </div>
         </div>
         {data ? (
           data.items.length ? (
-            <div className="table-wrap" aria-busy={pending}>
-              <table className="device-monitor-table">
+            <div
+              className="table-wrap"
+              aria-busy={pending}
+              role="region"
+              aria-label="Device results"
+              tabIndex={0}
+            >
+              <table
+                className={`device-monitor-table ${showDetails ? "with-details" : ""}`}
+              >
                 <caption className="visually-hidden">
                   Devices across all organizations
                 </caption>
@@ -275,10 +301,14 @@ export default function DevicesPage() {
                     <th>Device</th>
                     <th>Organization</th>
                     <th>Status</th>
-                    <th>Playback</th>
-                    <th>Health</th>
-                    <th>Player</th>
-                    <th>Last seen</th>
+                    <th className="device-playback">Playback</th>
+                    {showDetails && (
+                      <>
+                        <th>Health</th>
+                        <th>Player</th>
+                      </>
+                    )}
+                    <th className="device-last-seen">Last seen</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -290,13 +320,17 @@ export default function DevicesPage() {
                           {device.name}
                         </strong>
                         <small>{device.location || "No location"}</small>
-                        <small>{device.ip || "IP not reported"}</small>
+                        {showDetails && (
+                          <small>{device.ip || "IP not reported"}</small>
+                        )}
                       </td>
                       <td>
                         {device.organization ? (
                           <>
                             <strong>{device.organization.name}</strong>
-                            <small>{device.organization.slug}</small>
+                            {showDetails && (
+                              <small>{device.organization.slug}</small>
+                            )}
                           </>
                         ) : (
                           <span className="muted">Not assigned</span>
@@ -304,13 +338,18 @@ export default function DevicesPage() {
                       </td>
                       <td>
                         <Status>{device.status}</Status>
-                        <small>
-                          {device.networkStatus === "UNKNOWN"
-                            ? "Network not reported"
-                            : device.networkStatus}
+                        <small className="device-mobile-info">
+                          {timestamp(device.lastSeenAt)}
                         </small>
+                        {showDetails && (
+                          <small>
+                            {device.networkStatus === "UNKNOWN"
+                              ? "Network not reported"
+                              : displayLabel(device.networkStatus)}
+                          </small>
+                        )}
                       </td>
-                      <td>
+                      <td className="device-playback">
                         <span
                           className="device-content"
                           title={device.assignment || undefined}
@@ -323,25 +362,31 @@ export default function DevicesPage() {
                         >
                           {device.currentContent || "No content reported"}
                         </small>
-                        <small>
-                          {device.playbackStatus === "UNKNOWN"
-                            ? "Playback not reported"
-                            : device.playbackStatus}
-                        </small>
-                      </td>
-                      <td>
-                        {device.lastSeenAt ? (
-                          <>
-                            <span>
-                              CPU {device.cpu}% · RAM {device.ram}%
-                            </span>
-                            <small>{device.temp}°C</small>
-                          </>
-                        ) : (
-                          <span className="muted">Not reported</span>
+                        {showDetails && (
+                          <small>
+                            {device.playbackStatus === "UNKNOWN"
+                              ? "Playback not reported"
+                              : displayLabel(device.playbackStatus)}
+                          </small>
                         )}
                       </td>
-                      <td>
+                      {showDetails && (
+                        <>
+                          <td>
+                            {device.lastSeenAt ? (
+                              <>
+                                <span>
+                                  CPU {device.cpu}% · RAM {device.ram}%
+                                </span>
+                                <small>{device.temp}°C</small>
+                              </>
+                            ) : (
+                              <span className="muted">Not reported</span>
+                            )}
+                          </td>
+                        </>
+                      )}
+                      <td className="device-last-seen">
                         {device.playerVersion || "Not reported"}
                         <small>
                           {device.androidVersion

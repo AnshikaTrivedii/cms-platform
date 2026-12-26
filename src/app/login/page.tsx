@@ -1,7 +1,7 @@
 "use client";
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
-import { ShieldCheck, ArrowRight } from "lucide-react";
+import { ArrowRight, Eye, EyeOff } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { OrionLogo } from "@/components/shared/OrionLogo";
 export default function Login() {
@@ -9,6 +9,7 @@ export default function Login() {
   const router = useRouter();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => {
@@ -16,22 +17,19 @@ export default function Login() {
   }, [user, router]);
   return (
     <main className="login-page">
-      <section className="login-intro">
-        <OrionLogo height={95} dark />
-        <div className="eyebrow">
-          <ShieldCheck size={16} /> ORION INTERNAL
+      <section className="login-intro" aria-label="Orion Platform">
+        <span className="staff-brand">
+          <span className="brand-mark">
+            <OrionLogo height={24} mark decorative />
+          </span>
+          <strong>Orion Platform</strong>
+        </span>
+        <div>
+          <h2>Your digital signage workspace</h2>
+          <p>
+            Manage customer organizations, monitor devices, and review billing.
+          </p>
         </div>
-        <h1>
-          One place for
-          <br />
-          every client operation.
-        </h1>
-        <p>
-          Organizations, access, and billing.
-          <br />
-          The workspace for the people behind Orion.
-        </p>
-        <small>Orion Platform · Staff access</small>
       </section>
       <section className="login-form-wrap">
         <form
@@ -50,9 +48,10 @@ export default function Login() {
             }
           }}
         >
-          <span className="badge">STAFF PORTAL</span>
-          <h2>Welcome back</h2>
-          <p>Sign in with your Orion staff account.</p>
+          <div>
+            <h1>Sign in</h1>
+            <p>Use your Orion staff account to continue.</p>
+          </div>
           {(error || sessionError) && (
             <div className="notice error" role="alert">
               {error || sessionError}
@@ -75,18 +74,30 @@ export default function Login() {
               placeholder="you@orion-spectra.com"
             />
           </label>
-          <label>
-            Password
-            <input
-              name="password"
-              type="password"
-              autoComplete="current-password"
-              required
-              minLength={8}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-            />
-          </label>
+          <div className="field">
+            <label htmlFor="login-password">Password</label>
+            <div className="password-field">
+              <input
+                id="login-password"
+                name="password"
+                type={showPassword ? "text" : "password"}
+                autoComplete="current-password"
+                required
+                minLength={8}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+              <button
+                type="button"
+                className="icon-button"
+                aria-label={showPassword ? "Hide password" : "Show password"}
+                aria-controls="login-password"
+                onClick={() => setShowPassword((current) => !current)}
+              >
+                {showPassword ? <EyeOff size={17} /> : <Eye size={17} />}
+              </button>
+            </div>
+          </div>
           <button
             className="btn-primary"
             disabled={busy || loading || !!sessionError}

@@ -1,6 +1,7 @@
 "use client";
 import { useState } from "react";
 import { toast } from "react-hot-toast";
+import { displayLabel } from "@/lib/display";
 export function useAction() {
   const [pending, setPending] = useState(0);
   const [error, setError] = useState("");
@@ -20,10 +21,10 @@ export function useAction() {
   }
   return { busy: pending > 0, error, run };
 }
-export function Status({ children }: { children: React.ReactNode }) {
+export function Status({ children }: { children: string }) {
   return (
-    <span className={`status status-${String(children).toLowerCase()}`}>
-      {children}
+    <span className={`status status-${children.toLowerCase()}`}>
+      {displayLabel(children)}
     </span>
   );
 }

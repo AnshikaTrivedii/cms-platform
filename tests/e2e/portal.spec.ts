@@ -58,21 +58,27 @@ test("organization creation and first-admin invitations use the customer applica
   await page
     .getByLabel("Organization name", { exact: true })
     .fill("Northwind Screens");
-  await page.getByLabel("Slug", { exact: true }).fill("northwind");
   await page
     .getByRole("button", { name: "Create organization", exact: true })
     .click();
   await expect(
     page.getByRole("heading", { name: "Northwind Screens", exact: true }),
   ).toBeVisible();
+  const organizations = await (
+    await page.request.get("/api/gateway/organizations")
+  ).json();
+  expect(organizations).toContainEqual(
+    expect.objectContaining({
+      name: "Northwind Screens",
+      slug: "northwind-screens",
+    }),
+  );
   expect(
     await page.getByRole("button", { name: "Activate organization" }).count(),
   ).toBe(0);
   await page.getByLabel("Full name", { exact: true }).fill("First Admin");
   await page.getByLabel("Email", { exact: true }).fill("first@example.invalid");
-  await page
-    .getByRole("button", { name: "Create first-admin invitation" })
-    .click();
+  await page.getByRole("button", { name: "Create invitation link" }).click();
   await expect(page.locator("code")).toHaveText(
     "http://localhost:4000/accept-invitation?token=test-invitation",
   );
@@ -81,22 +87,34 @@ test("organization creation and first-admin invitations use the customer applica
     page.getByRole("heading", { name: "Access restricted" }),
   ).toBeVisible();
 });
-test("platform admins can set and clear a workspace storage limit", async ({ page }) => {
+test("platform admins can set and clear a workspace storage limit", async ({
+  page,
+}) => {
   await login(page, "PLATFORM_ADMIN");
   await page.getByRole("link", { name: "Organizations", exact: true }).click();
+  await page.getByRole("button", { name: "Storage", exact: true }).click();
   const limit = page.getByLabel("Storage limit (GB)", { exact: true });
   const save = page.getByRole("button", { name: "Save storage limit" });
-  await expect(page.getByText("1.25 GB used · Unlimited", { exact: true })).toBeVisible();
+  await expect(
+    page.getByText("1.25 GB used · Unlimited", { exact: true }),
+  ).toBeVisible();
   await limit.fill("2.5");
   await save.click();
-  await expect(page.getByText("1.25 GB used of 2.5 GB", { exact: true })).toBeVisible();
+  await expect(
+    page.getByText("1.25 GB used of 2.5 GB", { exact: true }),
+  ).toBeVisible();
   await limit.clear();
   await save.click();
-  await expect(page.getByText("1.25 GB used · Unlimited", { exact: true })).toBeVisible();
+  await expect(
+    page.getByText("1.25 GB used · Unlimited", { exact: true }),
+  ).toBeVisible();
 });
 test("super admin creates staff and billing records", async ({ page }) => {
   await login(page);
   await page.getByRole("link", { name: "Team", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Add staff account", exact: true })
+    .click();
   await page.getByLabel("Full name", { exact: true }).fill("Support Person");
   await page
     .getByLabel("Email", { exact: true })
@@ -108,16 +126,23 @@ test("super admin creates staff and billing records", async ({ page }) => {
   await page.getByRole("link", { name: "Billing", exact: true }).click();
   await page.getByRole("button", { name: "New plan", exact: true }).click();
   await page.getByLabel("Plan name", { exact: true }).fill("Business");
-  await page.getByLabel("Code", { exact: true }).fill("business");
-  await page.getByLabel("Currency (ISO code)").fill("INR");
-  await page.getByLabel("Reference price (minor units)").fill("5000");
-  await page.getByLabel("Device allowance", { exact: true }).fill("10");
-  await page
-    .getByRole("button", { name: "Create plan version", exact: true })
-    .click();
+  await page.getByLabel("Currency", { exact: true }).fill("INR");
+  await page.getByLabel("Reference price", { exact: true }).fill("49.99");
+  await page.getByLabel("Device limit", { exact: true }).fill("10");
+  await page.getByRole("button", { name: "Create plan", exact: true }).click();
   await expect(
     page.getByText("Plan version created", { exact: true }),
   ).toBeVisible();
+  const plans = await (
+    await page.request.get("/api/gateway/billing/plans")
+  ).json();
+  expect(plans).toContainEqual(
+    expect.objectContaining({
+      code: "business",
+      version: 1,
+      amountMinor: 4999,
+    }),
+  );
   await page
     .getByRole("button", { name: "Assign subscription", exact: true })
     .click();
@@ -125,10 +150,10 @@ test("super admin creates staff and billing records", async ({ page }) => {
     .getByRole("combobox", { name: "Organization", exact: true })
     .selectOption("org-a");
   await page
-    .getByRole("combobox", { name: "Plan version", exact: true })
+    .getByRole("combobox", { name: "Plan", exact: true })
     .selectOption("plan-1");
   await page
-    .getByLabel("Audit reason", { exact: true })
+    .getByLabel("Reason for this change", { exact: true })
     .fill("Client onboarding");
   await page
     .getByRole("button", { name: "Assign subscription", exact: true })
@@ -145,6 +170,12 @@ test("support is read-only, unfinished reports are honest, and the mobile menu w
   await page.setViewportSize({ width: 390, height: 844 });
   await login(page, "SUPPORT");
   await page.getByRole("button", { name: "Open menu" }).click();
+  await expect(
+    page.getByRole("button", { name: "Close menu", exact: true }),
+  ).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: "Open menu" })).toBeFocused();
+  await page.getByRole("button", { name: "Open menu" }).click();
   await page.getByRole("link", { name: "Organizations", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Acme Screens", exact: true }),
@@ -152,8 +183,10 @@ test("support is read-only, unfinished reports are honest, and the mobile menu w
   expect(
     await page.getByRole("button", { name: "New organization" }).count(),
   ).toBe(0);
+  await page.getByRole("button", { name: "People", exact: true }).click();
   await expect(page.getByText("Ava Client", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Open menu" }).click();
+  await page.getByText("Coming soon", { exact: true }).click();
   await page.getByRole("link", { name: "Reports", exact: true }).click();
   await expect(page.getByText("NOT YET AVAILABLE")).toBeVisible();
 });
@@ -180,6 +213,11 @@ test("staff can monitor devices across organizations and filter the fleet", asyn
 }) => {
   await page.clock.install();
   await login(page, "SUPPORT");
+  await expect(
+    page
+      .getByRole("region", { name: "Workspace at a glance" })
+      .getByText("3", { exact: true }),
+  ).toBeVisible();
   await page.getByRole("link", { name: "Devices", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Devices", exact: true }),
@@ -193,6 +231,11 @@ test("staff can monitor devices across organizations and filter the fleet", asyn
   await expect(
     page.getByRole("cell", { name: "Not assigned", exact: true }),
   ).toBeVisible();
+  await page.getByRole("button", { name: "Show technical details" }).click();
+  await expect(
+    page.getByRole("columnheader", { name: "Health" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Hide technical details" }).click();
   await page
     .getByRole("combobox", { name: "Organization", exact: true })
     .selectOption("org-b");
@@ -203,8 +246,14 @@ test("staff can monitor devices across organizations and filter the fleet", asyn
     page.getByRole("cell", { name: "Lobby Screen", exact: false }),
   ).toHaveCount(0);
   await page.getByRole("button", { name: "Reset", exact: true }).click();
-  await expect(page.getByRole("cell", { name: "Retail Screen", exact: false })).toBeVisible();
-  const automaticRefresh = page.waitForResponse(response => response.url().includes("/api/gateway/devices?") && response.status() === 200);
+  await expect(
+    page.getByRole("cell", { name: "Retail Screen", exact: false }),
+  ).toBeVisible();
+  const automaticRefresh = page.waitForResponse(
+    (response) =>
+      response.url().includes("/api/gateway/devices?") &&
+      response.status() === 200,
+  );
   await page.clock.fastForward(31_000);
   await automaticRefresh;
   await page
@@ -217,7 +266,9 @@ test("staff can monitor devices across organizations and filter the fleet", asyn
     page.getByRole("cell", { name: "Retail Screen", exact: false }),
   ).toHaveCount(0);
   await page.getByRole("button", { name: "Reset", exact: true }).click();
-  await page.getByRole("searchbox", { name: "Search devices" }).fill("No match");
+  await page
+    .getByRole("searchbox", { name: "Search devices" })
+    .fill("No match");
   await page.getByRole("button", { name: "Search", exact: true }).click();
   await expect(
     page.getByText("No devices match these filters.", { exact: true }),

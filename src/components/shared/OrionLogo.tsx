@@ -17,6 +17,7 @@ type OrionLogoProps = {
   height?: number;
   className?: string;
   priority?: boolean;
+  decorative?: boolean;
   /** Ribbon mark only, for the collapsed sidebar. */
   mark?: boolean;
   /** Full logo with the white background removed, for placing directly on tinted surfaces. */
@@ -29,6 +30,7 @@ export function OrionLogo({
   height = 56,
   className,
   priority = false,
+  decorative = false,
   mark = false,
   transparent = false,
   dark = false,
@@ -45,7 +47,7 @@ export function OrionLogo({
   return (
     <Image
       src={logo.src}
-      alt="Spectra"
+      alt={decorative ? "" : "Spectra"}
       width={width}
       height={height}
       priority={priority}

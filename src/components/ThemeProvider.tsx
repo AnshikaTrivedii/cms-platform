@@ -22,11 +22,11 @@ function subscribe(callback: () => void) {
 }
 function snapshot(): Theme {
   try {
-    return window.localStorage.getItem("orion-theme") === "light"
-      ? "light"
-      : "dark";
+    return window.localStorage.getItem("orion-theme") === "dark"
+      ? "dark"
+      : "light";
   } catch {
-    return "dark";
+    return "light";
   }
 }
 function setTheme(theme: Theme) {
@@ -42,7 +42,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const theme = useSyncExternalStore(
     subscribe,
     snapshot,
-    () => "dark" as Theme,
+    () => "light" as Theme,
   );
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
