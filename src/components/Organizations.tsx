@@ -15,6 +15,8 @@ type Organization = {
   primaryContactEmail: string | null;
   salesNotes: string | null;
   deviceLimit: number | null;
+  storageLimitBytes?: string | null;
+  storageUsedBytes?: string;
   _count: { devices: number; memberships?: number };
   memberships?: Array<{ role: string; status: string }>;
 };
@@ -69,6 +71,26 @@ function limit(value: FormDataEntryValue | null) {
     throw new Error("Device limit must be a positive whole number");
   return number;
 }
+const bytesPerGB = BigInt("1000000000");
+
+function storageLimit(value: FormDataEntryValue | null) {
+  const input = String(value ?? "").trim();
+  if (!input) return null;
+  if (!/^\d{1,10}(\.\d{1,9})?$/.test(input))
+    throw new Error("Enter a storage limit in GB");
+  const [whole, fraction = ""] = input.split(".");
+  const bytes = BigInt(whole) * bytesPerGB + BigInt(fraction.padEnd(9, "0"));
+  if (bytes <= BigInt(0) || bytes > BigInt("9223372036854775807"))
+    throw new Error("Storage limit must be positive and within the supported range");
+  return bytes.toString();
+}
+
+function storageGB(bytes: string) {
+  const value = BigInt(bytes);
+  const fraction = String(value % bytesPerGB).padStart(9, "0").replace(/0+$/, "");
+  return String(value / bytesPerGB) + (fraction ? "." + fraction : "");
+}
+
 export function Organizations({ customerUrl }: { customerUrl: string }) {
   const { user } = useAuth();
   const role = user?.platformRole;
@@ -588,6 +610,56 @@ export function Organizations({ customerUrl }: { customerUrl: string }) {
                         their permissions below after creation.
                       </p>
                       <button disabled={busy}>Create organization user</button>
+                    </form>
+                  )}
+                </section>
+              )}
+              {organization.storageUsedBytes !== undefined && (
+                <section className="glass-panel stack" key={organization.id + "-storage"}>
+                  <div className="section-title">
+                    <div>
+                      <h2>Media storage</h2>
+                      <p>
+                        {storageGB(organization.storageUsedBytes)} GB used
+                        {organization.storageLimitBytes
+                          ? " of " + storageGB(organization.storageLimitBytes) + " GB"
+                          : " · Unlimited"}
+                      </p>
+                    </div>
+                  </div>
+                  {admin && (
+                    <form
+                      className="stack"
+                      key={organization.storageLimitBytes ?? "unlimited"}
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        const fields = new FormData(event.currentTarget);
+                        void run(async () => {
+                          const storageLimitBytes = storageLimit(fields.get("storageLimit"));
+                          await apiRequest(`/api/platform/organizations/${organization.id}`, {
+                            method: "PATCH",
+                            body: JSON.stringify({ storageLimitBytes }),
+                          });
+                          await load();
+                        }, "Storage limit updated");
+                      }}
+                    >
+                      <div className="form-grid">
+                        <label>
+                          Storage limit (GB)
+                          <input
+                            name="storageLimit"
+                            inputMode="decimal"
+                            placeholder="Unlimited"
+                            defaultValue={organization.storageLimitBytes
+                              ? storageGB(organization.storageLimitBytes)
+                              : ""}
+                          />
+                        </label>
+                      </div>
+                      <div className="row">
+                        <button disabled={busy}>Save storage limit</button>
+                      </div>
                     </form>
                   )}
                 </section>

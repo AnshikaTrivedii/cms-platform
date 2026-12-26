@@ -81,6 +81,19 @@ test("organization creation and first-admin invitations use the customer applica
     page.getByRole("heading", { name: "Access restricted" }),
   ).toBeVisible();
 });
+test("platform admins can set and clear a workspace storage limit", async ({ page }) => {
+  await login(page, "PLATFORM_ADMIN");
+  await page.getByRole("link", { name: "Organizations", exact: true }).click();
+  const limit = page.getByLabel("Storage limit (GB)", { exact: true });
+  const save = page.getByRole("button", { name: "Save storage limit" });
+  await expect(page.getByText("1.25 GB used · Unlimited", { exact: true })).toBeVisible();
+  await limit.fill("2.5");
+  await save.click();
+  await expect(page.getByText("1.25 GB used of 2.5 GB", { exact: true })).toBeVisible();
+  await limit.clear();
+  await save.click();
+  await expect(page.getByText("1.25 GB used · Unlimited", { exact: true })).toBeVisible();
+});
 test("super admin creates staff and billing records", async ({ page }) => {
   await login(page);
   await page.getByRole("link", { name: "Team", exact: true }).click();

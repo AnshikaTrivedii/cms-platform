@@ -11,6 +11,8 @@ const organizations = [
     primaryContactEmail: "ava@example.invalid",
     salesNotes: "",
     deviceLimit: 10,
+    storageLimitBytes: null,
+    storageUsedBytes: "1250000000",
     _count: { devices: 2, memberships: 1 },
   },
 ];
